@@ -1,0 +1,31 @@
+name: End-to-end
+
+# Release check against the pinned GitHub releases and Docker image. Run it
+# by hand once the backend and frontend releases are published.
+on:
+  workflow_dispatch:
+    inputs:
+      docker:
+        description: Also test --docker with the pinned image
+        type: boolean
+        default: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests/e2e/run.sh
+        env:
+          E2E_MIN_FREE_GB: "10"
+        run: |
+          args=()
+          if [ "${{ inputs.docker }}" = true ]; then
+            image=$(sed -n 's/^DOCKER_IMAGE="\(.*\)"$/\1/p' install.sh)
+            version=$(sed -n 's/^BACKEND_VERSION="\(.*\)"$/\1/p' install.sh)
+            image=${image/\$BACKEND_VERSION/$version}
+            docker pull "$image"
+            args+=(--docker-image "$image")
+          fi
+          tests/e2e/run.sh "${args[@]}"

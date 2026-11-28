@@ -4,8 +4,10 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
 #
-# Run with --help for options. This build contains the installer interface
-# only; use --demo to see it without changing anything on the system.
+# Installs the Reeframe backend (a .deb running as reeframe.service, or a
+# Docker container with --docker) and the desktop app (a .deb), all prebuilt
+# from GitHub Releases. Run with --help for options; --demo shows the
+# installer without changing anything.
 
 # Stop early with a clear message when started by sh/dash instead of bash.
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -18,11 +20,27 @@ set -uo pipefail
 # ---------------------------------------------------------------------------
 # Pinned versions
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="0.1.0"
-REEFRAME_VERSION="0.1.0"
-BACKEND_VERSION="$REEFRAME_VERSION"
-FRONTEND_VERSION="$REEFRAME_VERSION"
+INSTALLER_VERSION="0.2.0"
+REEFRAME_VERSION="0.3.0"
+BACKEND_VERSION="0.3.0"
+FRONTEND_VERSION="0.3.0"
+
+BACKEND_REPO="reetmlabs/reeframe-backend"
+FRONTEND_REPO="reetmlabs/reeframe-frontend"
+DOCKER_IMAGE="ghcr.io/reetmlabs/reeframe-backend:$BACKEND_VERSION"
+DOCKER_CONTAINER="reeframe"
+DOCKER_LABEL="io.reeframe.installer"
+DOCKER_DOCS="https://docs.docker.com/engine/install/"
+
 BACKEND_PORT=8080
+API_URL="http://localhost:$BACKEND_PORT"
+ETC_DIR="/etc/reeframe"
+ENV_FILE="$ETC_DIR/env"
+FRONTEND_DEFAULTS="$ETC_DIR/frontend-defaults.json"
+FRONTEND_DEFAULTS_JSON='{"sites":[{"name":"This computer","url":"http://localhost:8080"}]}'
+DATA_DIR="/var/lib/reeframe"
+INSTALL_LOG="/var/log/reeframe-install.log"
+HEALTH_TIMEOUT=120
 
 # ---------------------------------------------------------------------------
 # Runtime state
@@ -30,7 +48,17 @@ BACKEND_PORT=8080
 DEMO=0
 PLAIN=0
 DEMO_FAIL=0
+MODE="install"
+USE_DOCKER=0
 LOG_FILE=""
+LOG_DEST=""
+LOG_COPY_PENDING=0
+SUDO_KEEPALIVE_PID=""
+OS_ID="" OS_VERSION="" OS_PRETTY="" OS_TAG="" OS_ARCH=""
+BACKEND_PKG="" FRONTEND_PKG=""
+BACKEND_OLD="" FRONTEND_OLD=""
+ADMIN_SKIP=0
+ADMIN_RESULT=""
 WORKDIR=""
 UI_READY=0
 SPINNER_PID=""
@@ -195,6 +223,9 @@ cleanup() {
   stop_pid "$BG_PID"
   BG_PID=""
   restore_terminal
+  finalize_log
+  stop_pid "$SUDO_KEEPALIVE_PID"
+  SUDO_KEEPALIVE_PID=""
   if [[ -n $WORKDIR && -d $WORKDIR ]]; then rm -rf -- "$WORKDIR"; fi
   exit "$rc"
 }
@@ -216,7 +247,7 @@ on_signal() {
   if ((UI_READY)); then
     printf '\n  %s%sInstaller interrupted.%s Nothing more will be done.\n' \
       "$C_BOLD" "$C_RED" "$C_RESET" >&3
-    [[ -n $LOG_FILE ]] && printf '  Log file: %s\n\n' "$LOG_FILE" >&3
+    [[ -n $LOG_DEST ]] && printf '  Log file: %s\n\n' "$LOG_DEST" >&3
   fi
   exit "$code"
 }
@@ -833,14 +864,661 @@ demo_main() {
   run_step "Generating secrets" demo_work 0.5 "/etc/reeframe/env: kept existing secrets (simulated)" || return
   run_step "Starting reeframe.service" demo_start_service || return
   run_step "Creating admin account" demo_work 0.8 "POST http://localhost:$BACKEND_PORT/auth/setup user=$ADMIN_USER password=(${#ADMIN_PASSWORD} characters) (simulated)" || return
-  run_step "Installing desktop app" demo_work 2.0 "dpkg -i $frontend_pkg (simulated)" || return
   run_step "Writing desktop app defaults" demo_work 0.4 "/etc/reeframe/frontend-defaults.json (simulated)" || return
+  run_step "Installing desktop app" demo_work 2.0 "dpkg -i $frontend_pkg (simulated)" || return
 }
 
 demo_start_service() {
   demo_work 1.8 "systemctl enable --now reeframe.service (simulated)" \
     "waiting for http://localhost:$BACKEND_PORT/health" || return
   step_warn "The backend listens on all interfaces, so other computers on your network can reach it"
+}
+
+# ---------------------------------------------------------------------------
+# Root access and logging
+# ---------------------------------------------------------------------------
+
+# Run a command as root: directly when the installer runs as root, otherwise
+# through sudo (already authorised by get_root, so it never prompts here).
+as_root() {
+  if ((EUID == 0)); then
+    "$@"
+  else
+    sudo -n "$@"
+  fi
+}
+
+get_root() {
+  ((EUID == 0)) && return 0
+  if ! command -v sudo >/dev/null 2>&1; then
+    ui_error "Installing needs root. Run this installer as root, or install sudo first."
+    exit 1
+  fi
+  ui_section "Administrator rights"
+  ui_note "Changing system packages and files under $ETC_DIR needs administrator rights."
+  if sudo -n true 2>/dev/null; then
+    ui_note "sudo is already authorised for this session."
+  else
+    if ! have_tty; then
+      ui_error "sudo needs a password and there is no terminal to ask on. Run as root or with passwordless sudo."
+      exit 1
+    fi
+    ui_note "sudo asks for your password once. The installer does not see or keep it."
+    # shellcheck disable=SC2024 # sudo reads the password from the terminal
+    if ! sudo -v </dev/tty; then
+      ui_error "sudo did not grant administrator rights."
+      exit 1
+    fi
+  fi
+  log "sudo authorised"
+  # Keep the sudo timestamp fresh while slow steps run.
+  (
+    trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    while :; do
+      sleep 50 &
+      s=$!
+      wait "$s"
+      sudo -n -v 2>/dev/null || exit 0
+    done
+  ) &
+  SUDO_KEEPALIVE_PID=$!
+  LOG_DEST=$INSTALL_LOG
+}
+
+# The real installer logs to INSTALL_LOG. As root it writes there directly;
+# otherwise it logs to a private temp file and appends that to INSTALL_LOG
+# when it ends.
+init_log() {
+  if [[ -n ${REEFRAME_LOG:-} ]]; then
+    LOG_FILE=$REEFRAME_LOG
+  elif ((!DEMO && EUID == 0)); then
+    LOG_FILE=$INSTALL_LOG
+  else
+    LOG_FILE="${TMPDIR:-/tmp}/reeframe-install-$(date +%Y%m%d-%H%M%S).log"
+    ((DEMO)) || LOG_COPY_PENDING=1
+  fi
+  if ! (umask 077 && : >>"$LOG_FILE") 2>/dev/null; then
+    echo "Cannot write the log file $LOG_FILE" >&2
+    exit 1
+  fi
+  LOG_DEST=$LOG_FILE
+  log "Reeframe installer $INSTALLER_VERSION, Reeframe $REEFRAME_VERSION"
+  log "Args: mode=$MODE docker=$USE_DOCKER demo=$DEMO plain=$PLAIN demo_fail=$DEMO_FAIL"
+  log "Host: $(uname -srm), user id $EUID"
+  log "Terminal: TERM=${TERM:-unset} stdout_tty=$([[ -t 1 ]] && echo yes || echo no)"
+  [[ -n ${REEFRAME_PACKAGES_DIR:-} ]] && log "Packages from local folder: $REEFRAME_PACKAGES_DIR"
+  [[ -n ${REEFRAME_DOCKER_IMAGE:-} ]] && log "Docker image override: $REEFRAME_DOCKER_IMAGE"
+  return 0
+}
+
+finalize_log() {
+  ((LOG_COPY_PENDING)) || return 0
+  LOG_COPY_PENDING=0
+  [[ $LOG_DEST == "$INSTALL_LOG" ]] || return 0
+  if as_root sh -c 'cat >>"$1" && chmod 0644 "$1"' sh "$INSTALL_LOG" <"$LOG_FILE" 2>/dev/null; then
+    rm -f -- "$LOG_FILE"
+  else
+    LOG_DEST=$LOG_FILE
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+
+read_os_release() {
+  local line key value
+  [[ -r /etc/os-release ]] || return 0
+  while IFS= read -r line; do
+    key=${line%%=*}
+    value=${line#*=}
+    value=${value#\"}
+    value=${value%\"}
+    case $key in
+      ID) OS_ID=$value ;;
+      VERSION_ID) OS_VERSION=$value ;;
+      PRETTY_NAME) OS_PRETTY=$value ;;
+    esac
+  done </etc/os-release
+}
+
+check_system() {
+  read_os_release
+  OS_ARCH=$(uname -m)
+  echo "OS: ${OS_PRETTY:-unknown} (ID=$OS_ID VERSION_ID=$OS_VERSION), arch: $OS_ARCH"
+  case "$OS_ID:$OS_VERSION" in
+    ubuntu:24.04) OS_TAG="ubuntu24.04" ;;
+    debian:12) OS_TAG="debian12" ;;
+    *)
+      STEP_ERROR="Reeframe supports Ubuntu 24.04 and Debian 12; this computer runs ${OS_PRETTY:-an unknown system}"
+      return 1
+      ;;
+  esac
+  if [[ $OS_ARCH != x86_64 ]]; then
+    STEP_ERROR="Reeframe supports x86_64 (amd64) only; this computer is $OS_ARCH"
+    return 1
+  fi
+  if ((!USE_DOCKER)) && [[ ! -d /run/systemd/system ]]; then
+    STEP_ERROR="systemd is not running here, and the backend runs as a systemd service. Try --docker"
+    return 1
+  fi
+  BACKEND_PKG="reeframe-backend_${BACKEND_VERSION}_${OS_TAG}_amd64.deb"
+  FRONTEND_PKG="reeframe-frontend_${FRONTEND_VERSION}_amd64.deb"
+}
+
+check_tools() {
+  local t missing=()
+  if ((USE_DOCKER)) && ! command -v docker >/dev/null 2>&1; then
+    STEP_ERROR="Docker is not installed. Install it first: $DOCKER_DOCS"
+    return 1
+  fi
+  for t in curl sha256sum apt-get dpkg-query; do
+    command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+  done
+  if ((${#missing[@]})); then
+    STEP_ERROR="Missing required tools: ${missing[*]}"
+    return 1
+  fi
+  if [[ -n ${REEFRAME_PACKAGES_DIR:-} && ! -d $REEFRAME_PACKAGES_DIR ]]; then
+    STEP_ERROR="REEFRAME_PACKAGES_DIR is not a folder: $REEFRAME_PACKAGES_DIR"
+    return 1
+  fi
+  command -v openssl >/dev/null 2>&1 || echo "openssl not found; secrets will come from /dev/urandom"
+  echo "Tools found: curl sha256sum apt-get dpkg-query"
+}
+
+# Installed version of a package, in REPLY (empty when not installed).
+installed_version() {
+  REPLY=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$1" 2>/dev/null) || REPLY=""
+  if [[ $REPLY == installed\ * ]]; then
+    REPLY=${REPLY#installed }
+  else
+    REPLY=""
+  fi
+}
+
+# 0 when our container exists, 1 when no container has that name, 2 when a
+# container of that name exists that this installer did not create.
+our_container() {
+  local label
+  label=$(as_root docker inspect -f "{{ index .Config.Labels \"$DOCKER_LABEL\" }}" "$DOCKER_CONTAINER" 2>/dev/null) || return 1
+  [[ $label == 1 ]] && return 0
+  return 2
+}
+
+check_current() {
+  installed_version reeframe-backend
+  BACKEND_OLD=$REPLY
+  installed_version reeframe-frontend
+  FRONTEND_OLD=$REPLY
+  echo "Installed: backend=${BACKEND_OLD:-none} frontend=${FRONTEND_OLD:-none}"
+
+  local rc=1
+  if command -v docker >/dev/null 2>&1; then
+    our_container
+    rc=$?
+  fi
+  if ((USE_DOCKER)); then
+    if [[ -n $BACKEND_OLD ]]; then
+      STEP_ERROR="The backend is installed as a package (reeframe.service). Remove it with --uninstall, then run --docker again"
+      return 1
+    fi
+    if ((rc == 2)); then
+      STEP_ERROR="A container named '$DOCKER_CONTAINER' exists that this installer did not create. Rename or remove it first"
+      return 1
+    fi
+  elif ((rc == 0)); then
+    STEP_ERROR="The backend runs in Docker (container '$DOCKER_CONTAINER'). Run the installer with --docker, or --uninstall first"
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Downloads and checksums
+# ---------------------------------------------------------------------------
+
+release_url() { # repo version file
+  REPLY="https://github.com/$1/releases/download/v$2/$3"
+}
+
+# Fetch a package and its SHA256SUMS into WORKDIR/<kind>/. With
+# REEFRAME_PACKAGES_DIR set, both come from that folder instead of GitHub.
+# Usage: fetch_package <kind> <repo> <version> <file>
+fetch_package() {
+  local repo=$2 version=$3 file=$4 dir="$WORKDIR/$1"
+  mkdir -p "$dir"
+  chmod 0755 "$dir"
+  if [[ -n ${REEFRAME_PACKAGES_DIR:-} ]]; then
+    local src="$REEFRAME_PACKAGES_DIR/$file"
+    if [[ ! -f $src ]]; then
+      STEP_ERROR="$file is not in REEFRAME_PACKAGES_DIR ($REEFRAME_PACKAGES_DIR)"
+      return 1
+    fi
+    download "file://$(realpath "$src")" "$dir/$file" || return
+    # Every SHA256SUMS* file in the folder counts, so backend and frontend
+    # sums can sit side by side (for example SHA256SUMS and SHA256SUMS.frontend).
+    cat "$REEFRAME_PACKAGES_DIR"/SHA256SUMS* >"$dir/SHA256SUMS" 2>/dev/null
+  else
+    release_url "$repo" "$version" "$file"
+    download "$REPLY" "$dir/$file" || return
+    release_url "$repo" "$version" SHA256SUMS
+    if ! curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$REPLY"; then
+      STEP_ERROR="Could not download SHA256SUMS: $REPLY"
+      return 1
+    fi
+  fi
+  chmod 0644 "$dir/$file"
+}
+
+verify_package() { # kind file
+  local dir="$WORKDIR/$1" file=$2 line
+  line=$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1 "  " f; exit }' "$dir/SHA256SUMS" 2>/dev/null)
+  if [[ -z $line ]]; then
+    STEP_ERROR="SHA256SUMS has no entry for $file"
+    return 1
+  fi
+  if ! (cd "$dir" && printf '%s\n' "$line" | sha256sum -c -); then
+    STEP_ERROR="Checksum mismatch for $file. The download is damaged or was changed"
+    return 1
+  fi
+}
+
+verify_packages() {
+  if ((!USE_DOCKER)); then
+    verify_package backend "$BACKEND_PKG" || return
+  fi
+  verify_package frontend "$FRONTEND_PKG"
+}
+
+# ---------------------------------------------------------------------------
+# Install steps
+# ---------------------------------------------------------------------------
+
+apt_get() {
+  as_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 \
+    apt-get -y -o DPkg::Lock::Timeout=300 \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+}
+
+update_package_lists() {
+  if ! apt_get update; then
+    step_warn "apt-get update reported errors; continuing with the current package lists"
+  fi
+}
+
+# Write the two secrets to ENV_FILE (root, 0600) unless they already have a
+# value. The values are generated inside the root shell, so they never show
+# up in a command line.
+write_secrets() {
+  as_root bash -s -- "$ENV_FILE" <<'EOF'
+set -eu
+f=$1
+umask 077
+install -d -m 0755 "$(dirname "$f")"
+[ -f "$f" ] || : >"$f"
+if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >>"$f"; fi
+gen() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 32
+  else
+    head -c 32 /dev/urandom | base64
+  fi
+}
+for key in VMS_ENCRYPTION_KEY VMS_AUTH__JWT_SECRET; do
+  if grep -Eq "^[[:space:]]*${key}=[^[:space:]]" "$f"; then
+    echo "$key: kept the existing value"
+  else
+    printf '%s=%s\n' "$key" "$(gen)" >>"$f"
+    echo "$key: generated"
+  fi
+done
+chown root:root "$f"
+chmod 0600 "$f"
+EOF
+}
+
+install_backend() {
+  if [[ -n $BACKEND_OLD ]] && dpkg --compare-versions "$BACKEND_OLD" gt "$BACKEND_VERSION"; then
+    step_warn "Backend $BACKEND_OLD is newer than $BACKEND_VERSION; left as it is"
+    return 0
+  fi
+  if [[ $BACKEND_OLD == "$BACKEND_VERSION" ]]; then
+    echo "Backend $BACKEND_VERSION is already installed"
+    return 0
+  fi
+  apt_get install "$WORKDIR/backend/$BACKEND_PKG"
+}
+
+wait_for_backend() { # hint for the error message
+  local hint=$1 waited=0 state
+  while ((waited < HEALTH_TIMEOUT)); do
+    if curl -fsS -m 3 -o /dev/null "$API_URL/health" 2>/dev/null; then
+      echo "Backend answered on $API_URL/health after ${waited}s"
+      return 0
+    fi
+    if ((!USE_DOCKER)); then
+      state=$(systemctl is-active reeframe.service 2>/dev/null)
+      if [[ $state == failed ]]; then
+        as_root journalctl -u reeframe.service -n 30 --no-pager 2>&1
+        STEP_ERROR="reeframe.service failed to start. See: $hint"
+        return 1
+      fi
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  if ((USE_DOCKER)); then
+    as_root docker logs --tail 30 "$DOCKER_CONTAINER" 2>&1
+  else
+    as_root journalctl -u reeframe.service -n 30 --no-pager 2>&1
+  fi
+  STEP_ERROR="The backend did not answer on $API_URL/health within ${HEALTH_TIMEOUT}s. See: $hint"
+  return 1
+}
+
+lan_warning() {
+  step_warn "The backend listens on all interfaces, so other computers on your network can reach it"
+}
+
+start_service() {
+  as_root systemctl daemon-reload
+  as_root systemctl enable reeframe.service || {
+    STEP_ERROR="Could not enable reeframe.service"
+    return 1
+  }
+  if ! as_root systemctl start reeframe.service; then
+    as_root journalctl -u reeframe.service -n 30 --no-pager 2>&1
+    STEP_ERROR="reeframe.service did not start. See: journalctl -u reeframe"
+    return 1
+  fi
+  wait_for_backend "journalctl -u reeframe" || return
+  lan_warning
+}
+
+docker_image() { REPLY=${REEFRAME_DOCKER_IMAGE:-$DOCKER_IMAGE}; }
+
+pull_image() {
+  docker_image
+  local image=$REPLY
+  if as_root docker image inspect "$image" >/dev/null 2>&1; then
+    echo "Image $image is already present"
+    return 0
+  fi
+  if ! as_root docker pull "$image"; then
+    STEP_ERROR="Could not pull $image"
+    return 1
+  fi
+}
+
+start_container() {
+  docker_image
+  local image=$REPLY uid gid current running
+  if ! uid=$(as_root docker run --rm --entrypoint id "$image" -u) ||
+    ! gid=$(as_root docker run --rm --entrypoint id "$image" -g); then
+    STEP_ERROR="Could not read the service user from $image"
+    return 1
+  fi
+  echo "Image user: $uid:$gid"
+  as_root install -d -m 0750 "$DATA_DIR"
+  if [[ $(as_root stat -c '%u:%g' "$DATA_DIR") != "$uid:$gid" ]]; then
+    as_root chown -R "$uid:$gid" "$DATA_DIR"
+  fi
+
+  if our_container; then
+    current=$(as_root docker inspect -f '{{.Config.Image}}' "$DOCKER_CONTAINER")
+    running=$(as_root docker inspect -f '{{.State.Running}}' "$DOCKER_CONTAINER")
+    if [[ $current == "$image" ]]; then
+      echo "Container already uses $image (running=$running)"
+      [[ $running == true ]] || as_root docker start "$DOCKER_CONTAINER"
+      wait_for_backend "docker logs $DOCKER_CONTAINER" || return
+      lan_warning
+      return 0
+    fi
+    echo "Replacing container ($current) with $image"
+    as_root docker rm -f "$DOCKER_CONTAINER"
+  fi
+
+  if ! as_root docker run -d --name "$DOCKER_CONTAINER" --label "$DOCKER_LABEL=1" \
+    --restart unless-stopped --network host --env-file "$ENV_FILE" \
+    -v "$DATA_DIR:/var/lib/reeframe" "$image"; then
+    STEP_ERROR="Could not start the backend container"
+    return 1
+  fi
+  wait_for_backend "docker logs $DOCKER_CONTAINER" || return
+  lan_warning
+}
+
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\t'/\\t}
+  REPLY=$s
+}
+
+# Ask the backend whether an admin exists without creating one: /auth/setup
+# answers 409 once any user exists, and rejects an empty password otherwise.
+# Returns 0 when an admin exists, 1 when not, 2 when the backend is down.
+admin_probe() {
+  local code
+  code=$(printf '{"username":"","password":""}' | curl -s -m 5 -o /dev/null -w '%{http_code}' \
+    -X POST -H 'content-type: application/json' --data-binary @- "$API_URL/auth/setup" 2>/dev/null)
+  case $code in
+    409) return 0 ;;
+    000 | "") return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
+create_admin() {
+  if ((ADMIN_SKIP)); then
+    echo "An admin already exists; not creating one"
+    ADMIN_RESULT="existing"
+    return 0
+  fi
+  local user pass code out="$WORKDIR/setup.json" msg
+  json_escape "$ADMIN_USER"
+  user=$REPLY
+  json_escape "$ADMIN_PASSWORD"
+  pass=$REPLY
+  code=$(printf '{"username":"%s","password":"%s"}' "$user" "$pass" |
+    curl -sS -m 30 -o "$out" -w '%{http_code}' -X POST \
+      -H 'content-type: application/json' --data-binary @- "$API_URL/auth/setup")
+  case $code in
+    200 | 201)
+      echo "Created admin '$ADMIN_USER'"
+      ADMIN_RESULT="created"
+      ;;
+    409)
+      echo "An admin already exists; not creating one"
+      ADMIN_RESULT="existing"
+      ;;
+    *)
+      msg=$(head -c 300 "$out" 2>/dev/null)
+      echo "POST /auth/setup answered HTTP $code: $msg"
+      STEP_ERROR="Creating the admin failed (HTTP $code): $msg"
+      rm -f -- "$out"
+      return 1
+      ;;
+  esac
+  # The response carries access tokens; do not keep it.
+  rm -f -- "$out"
+}
+
+write_frontend_defaults() {
+  printf '%s' "$FRONTEND_DEFAULTS_JSON" |
+    as_root sh -c 'umask 022; install -d -m 0755 "$1" && cat >"$2.tmp" && chmod 0644 "$2.tmp" && mv -f "$2.tmp" "$2"' \
+      sh "$ETC_DIR" "$FRONTEND_DEFAULTS" || {
+    STEP_ERROR="Could not write $FRONTEND_DEFAULTS"
+    return 1
+  }
+  echo "Wrote $FRONTEND_DEFAULTS"
+}
+
+install_frontend() {
+  if [[ -n $FRONTEND_OLD ]] && dpkg --compare-versions "$FRONTEND_OLD" gt "$FRONTEND_VERSION"; then
+    step_warn "Desktop app $FRONTEND_OLD is newer than $FRONTEND_VERSION; left as it is"
+  elif [[ $FRONTEND_OLD == "$FRONTEND_VERSION" ]]; then
+    echo "Desktop app $FRONTEND_VERSION is already installed"
+  else
+    apt_get install "$WORKDIR/frontend/$FRONTEND_PKG" || return
+  fi
+  if ! command -v reeframe >/dev/null 2>&1; then
+    STEP_ERROR="The desktop app installed, but the 'reeframe' command is missing"
+    return 1
+  fi
+  local bin=/opt/reeframe/bin/reeframe-fe missing
+  if [[ -x $bin ]] && command -v ldd >/dev/null 2>&1; then
+    missing=$(ldd "$bin" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
+    if [[ -n $missing ]]; then
+      echo "Unresolved libraries: $missing"
+      step_warn "The desktop app is missing libraries: $missing"
+    fi
+  fi
+}
+
+install_main() {
+  local backend_title="Installing backend $BACKEND_VERSION"
+
+  ui_section "Checking"
+  if ((USE_DOCKER)); then STEP_TOTAL=12; else STEP_TOTAL=13; fi
+  run_step "Checking the system" check_system || return
+  run_step "Checking required tools" check_tools || return
+
+  if admin_probe; then
+    ADMIN_SKIP=1
+    ADMIN_USER="(existing)"
+    ui_section "Administrator account"
+    ui_note "The backend already has an admin account, so none is created."
+  else
+    ask_admin
+  fi
+  get_root
+
+  ui_section "Installing"
+  run_step "Checking the current installation" check_current || return
+  if ((USE_DOCKER)); then
+    docker_image
+    run_step "Downloading backend image" pull_image || return
+  else
+    run_step --progress "Downloading backend $BACKEND_VERSION" \
+      fetch_package backend "$BACKEND_REPO" "$BACKEND_VERSION" "$BACKEND_PKG" || return
+  fi
+  run_step --progress "Downloading desktop app $FRONTEND_VERSION" \
+    fetch_package frontend "$FRONTEND_REPO" "$FRONTEND_VERSION" "$FRONTEND_PKG" || return
+  run_step "Verifying checksums" verify_packages || return
+  run_step "Updating package lists" update_package_lists || return
+  run_step "Writing secrets to $ENV_FILE" write_secrets || return
+  if ((USE_DOCKER)); then
+    run_step "Starting the backend container" start_container || return
+  else
+    if [[ $BACKEND_OLD == "$BACKEND_VERSION" ]]; then
+      backend_title="Backend $BACKEND_VERSION is already installed"
+    elif [[ -n $BACKEND_OLD ]]; then
+      backend_title="Upgrading backend $BACKEND_OLD to $BACKEND_VERSION"
+    fi
+    run_step "$backend_title" install_backend || return
+    run_step "Starting reeframe.service" start_service || return
+  fi
+  run_step "Creating admin account" create_admin || return
+  run_step "Writing desktop app defaults" write_frontend_defaults || return
+  local frontend_title="Installing desktop app $FRONTEND_VERSION"
+  if [[ $FRONTEND_OLD == "$FRONTEND_VERSION" ]]; then
+    frontend_title="Desktop app $FRONTEND_VERSION is already installed"
+  elif [[ -n $FRONTEND_OLD ]]; then
+    frontend_title="Upgrading desktop app $FRONTEND_OLD to $FRONTEND_VERSION"
+  fi
+  run_step "$frontend_title" install_frontend || return
+}
+
+# ---------------------------------------------------------------------------
+# Uninstall and purge
+# ---------------------------------------------------------------------------
+
+confirm_purge() {
+  ui_section "Delete all data"
+  ui_warn "--purge deletes $DATA_DIR (database and recordings) and $ETC_DIR (secrets and settings)."
+  if [[ ${REEFRAME_CONFIRM_PURGE:-} == yes ]]; then
+    ui_note "Confirmed by REEFRAME_CONFIRM_PURGE=yes."
+    return 0
+  fi
+  if ! have_tty; then
+    ui_error "No terminal to confirm on. Set REEFRAME_CONFIRM_PURGE=yes to purge without asking."
+    exit 1
+  fi
+  prompt_line "Type 'delete' to confirm"
+  if [[ $REPLY != delete ]]; then
+    ui_note "Not confirmed. Nothing was changed."
+    exit 1
+  fi
+  log "Purge confirmed"
+}
+
+remove_container() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "Docker is not installed; no container to remove"
+    return 0
+  fi
+  our_container
+  case $? in
+    0)
+      as_root docker rm -f "$DOCKER_CONTAINER" || {
+        STEP_ERROR="Could not remove the container '$DOCKER_CONTAINER'"
+        return 1
+      }
+      echo "Removed container $DOCKER_CONTAINER"
+      ;;
+    2) step_warn "Left the container '$DOCKER_CONTAINER' alone; this installer did not create it" ;;
+    *) echo "No backend container" ;;
+  esac
+}
+
+remove_packages() {
+  local -a pkgs=()
+  installed_version reeframe-backend
+  [[ -n $REPLY ]] && pkgs+=(reeframe-backend)
+  installed_version reeframe-frontend
+  [[ -n $REPLY ]] && pkgs+=(reeframe-frontend)
+  if ((${#pkgs[@]} == 0)); then
+    echo "No Reeframe packages installed"
+    return 0
+  fi
+  # remove, not purge: the backend's purge script would delete the data.
+  apt_get remove "${pkgs[@]}" || {
+    STEP_ERROR="apt-get remove ${pkgs[*]} failed"
+    return 1
+  }
+}
+
+delete_data() {
+  local -a rc=()
+  local p
+  for p in reeframe-backend reeframe-frontend; do
+    if [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == config-files ]]; then
+      rc+=("$p")
+    fi
+  done
+  ((${#rc[@]})) && apt_get purge "${rc[@]}"
+  as_root rm -rf -- "$DATA_DIR" "$ETC_DIR" || {
+    STEP_ERROR="Could not delete $DATA_DIR and $ETC_DIR"
+    return 1
+  }
+  echo "Deleted $DATA_DIR and $ETC_DIR"
+}
+
+uninstall_main() {
+  if [[ $MODE == purge ]]; then STEP_TOTAL=3; else STEP_TOTAL=2; fi
+  [[ $MODE == purge ]] && confirm_purge
+  get_root
+  ui_section "Removing"
+  run_step "Removing the backend container" remove_container || return
+  run_step "Removing packages" remove_packages || return
+  if [[ $MODE == purge ]]; then
+    run_step "Deleting data and settings" delete_data || return
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -858,22 +1536,54 @@ local_ip() {
 show_summary() {
   now_us
   fmt_duration $((NOW_US - RUN_START))
-  local took=$REPLY
+  local took=$REPLY title color=$C_GREEN
   local -a rows=()
-  rows+=($'Address\t'"http://localhost:$BACKEND_PORT")
+
+  if [[ $MODE != install ]]; then
+    if [[ $MODE == purge ]]; then
+      title="Reeframe is removed, data deleted"
+      rows+=($'Removed\t'"backend, desktop app, $DATA_DIR, $ETC_DIR")
+    else
+      title="Reeframe is removed"
+      rows+=($'Removed\t'"backend and desktop app")
+      rows+=($'Kept\t'"$DATA_DIR (database, recordings)")
+      rows+=($'\t'"$ETC_DIR (secrets, settings)")
+      rows+=($'\t'"Delete them with: bash install.sh --purge")
+    fi
+    rows+=($'Log file\t'"$LOG_DEST")
+    ((${#ALL_WARNINGS[@]})) && color=$C_YELLOW
+    ui_box "$color" "$title" "${rows[@]}"
+    printf '\n'
+    return
+  fi
+
+  rows+=($'Address\t'"$API_URL")
   local_ip
   [[ -n $REPLY ]] && rows+=($'\t'"http://$REPLY:$BACKEND_PORT (local network)")
-  rows+=($'Admin\t'"$ADMIN_USER")
-  rows+=($'Open app\t'"Start \"Reeframe\" from your applications menu")
-  rows+=($'Service\t'"systemctl status reeframe")
-  rows+=($'Log file\t'"$LOG_FILE")
+  case $ADMIN_RESULT in
+    created) rows+=($'Admin\t'"$ADMIN_USER") ;;
+    existing) rows+=($'Admin\t'"an admin already existed; sign in with it") ;;
+    *) rows+=($'Admin\t'"$ADMIN_USER") ;;
+  esac
+  rows+=($'Open app\t'"Start \"Reeframe\" from your applications menu,")
+  rows+=($'\t'"or run: reeframe")
+  if ((DEMO)); then
+    rows+=($'Service\t'"systemctl status reeframe")
+  elif ((USE_DOCKER)); then
+    rows+=($'Service\t'"docker logs $DOCKER_CONTAINER")
+  else
+    rows+=($'Service\t'"systemctl status reeframe")
+  fi
+  rows+=($'Secrets\t'"$ENV_FILE (keep a backup)")
+  rows+=($'Log file\t'"$LOG_DEST")
   rows+=($'Took\t'"$took")
 
+  title="Reeframe $REEFRAME_VERSION is ready"
   if ((${#ALL_WARNINGS[@]})); then
-    ui_box "$C_YELLOW" "Reeframe is ready, with warnings" "${rows[@]}"
-  else
-    ui_box "$C_GREEN" "Reeframe is ready" "${rows[@]}"
+    title+=", with warnings"
+    color=$C_YELLOW
   fi
+  ui_box "$color" "$title" "${rows[@]}"
   if ((DEMO)); then
     printf '\n  %sThis was a demo. Nothing was downloaded, installed or changed.%s\n\n' "$C_YELLOW" "$C_RESET"
   else
@@ -885,7 +1595,7 @@ show_failure() {
   local -a rows=()
   rows+=($'Failed at\t'"step $STEP_N of $STEP_TOTAL: $STEP_TITLE")
   rows+=($'Reason\t'"$STEP_ERROR")
-  rows+=($'Log file\t'"$LOG_FILE")
+  rows+=($'Log file\t'"$LOG_DEST")
   rows+=("")
   rows+=("Fix the problem above and run the installer again.")
   ui_box "$C_RED" "Installation failed" "${rows[@]}"
@@ -903,20 +1613,37 @@ Reeframe installer $INSTALLER_VERSION (Reeframe $REEFRAME_VERSION)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
+  curl -fsSL .../install.sh | bash -s -- [options]
   bash install.sh [options]
 
+Installs or upgrades the backend (reeframe.service) and the desktop app.
+Supported: Ubuntu 24.04 and Debian 12 on x86_64. Run it again to upgrade;
+secrets and data are kept.
+
 Options:
+  --docker          Run the backend in Docker ($DOCKER_IMAGE)
+  --uninstall       Remove the backend and the desktop app, keep data
+  --purge           Also delete $DATA_DIR and $ETC_DIR (asks first)
+  --plain           No colours, animation or cursor movement
   --demo            Walk through the installer without changing anything
   --demo-fail N     With --demo, make step N fail to show the error view
-  --plain           No colours, animation or cursor movement
   -h, --help        Show this help
   --version         Show the installer version
 
 Environment:
   REEFRAME_ADMIN_USER, REEFRAME_ADMIN_PASSWORD
                     Admin account to create, instead of asking
+  REEFRAME_CONFIRM_PURGE=yes
+                    Confirm --purge without asking
   NO_COLOR          Same as --plain when set
-  REEFRAME_LOG      Log file path
+  REEFRAME_LOG      Log file path (default $INSTALL_LOG)
+
+Testing:
+  REEFRAME_PACKAGES_DIR
+                    Take the .deb files and SHA256SUMS* from this folder
+                    instead of GitHub Releases
+  REEFRAME_DOCKER_IMAGE
+                    Use this image with --docker instead of the pinned one
   REEFRAME_DEMO_URL With --demo, really download this URL in the first
                     download step (to a temp dir, deleted on exit)
 EOF
@@ -925,6 +1652,9 @@ EOF
 parse_args() {
   while (($#)); do
     case $1 in
+      --docker) USE_DOCKER=1 ;;
+      --uninstall) MODE="uninstall" ;;
+      --purge) MODE="purge" ;;
       --demo) DEMO=1 ;;
       --plain) PLAIN=1 ;;
       --demo-fail)
@@ -942,22 +1672,10 @@ parse_args() {
     esac
     shift
   done
-}
-
-init_log() {
-  if [[ -n ${REEFRAME_LOG:-} ]]; then
-    LOG_FILE=$REEFRAME_LOG
-  else
-    LOG_FILE="${TMPDIR:-/tmp}/reeframe-install-$(date +%Y%m%d-%H%M%S).log"
+  if ((DEMO)) && [[ $MODE != install ]]; then
+    echo "--demo only shows the install." >&2
+    exit 2
   fi
-  if ! : >>"$LOG_FILE" 2>/dev/null; then
-    echo "Cannot write the log file $LOG_FILE" >&2
-    exit 1
-  fi
-  log "Reeframe installer $INSTALLER_VERSION, Reeframe $REEFRAME_VERSION"
-  log "Args: demo=$DEMO plain=$PLAIN demo_fail=$DEMO_FAIL"
-  log "Host: $(uname -srm)"
-  log "Terminal: TERM=${TERM:-unset} stdout_tty=$([[ -t 1 ]] && echo yes || echo no)"
 }
 
 main() {
@@ -966,12 +1684,6 @@ main() {
     exit 1
   fi
   parse_args "$@"
-
-  if ((!DEMO)); then
-    echo "This build only contains the installer preview. Run it with --demo:" >&2
-    echo "  bash install.sh --demo" >&2
-    exit 2
-  fi
 
   ui_init
   init_log
@@ -984,13 +1696,23 @@ main() {
   now_us
   RUN_START=$NOW_US
   ui_banner
-  if ((PLAIN)); then
-    printf 'Log file: %s\n' "$LOG_FILE"
-  else
-    printf '    %sLog file: %s%s\n' "$C_DIM" "$LOG_FILE" "$C_RESET"
+  if ((DEMO)); then
+    if ((PLAIN)); then
+      printf 'Log file: %s\n' "$LOG_FILE"
+    else
+      printf '    %sLog file: %s%s\n' "$C_DIM" "$LOG_FILE" "$C_RESET"
+    fi
   fi
 
-  if ! demo_main; then
+  local ok=0
+  if ((DEMO)); then
+    demo_main && ok=1
+  elif [[ $MODE == install ]]; then
+    install_main && ok=1
+  else
+    uninstall_main && ok=1
+  fi
+  if ((!ok)); then
     show_failure
     exit 1
   fi
