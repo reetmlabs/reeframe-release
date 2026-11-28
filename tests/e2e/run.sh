@@ -120,9 +120,11 @@ run_installer() { # container args...
 }
 
 install_test_tools() { # container
-  in_c "$1" bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3-gi \
-    gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-    gstreamer1.0-tools jq >/tmp/test-tools.log 2>&1' &&
+  # Test camera (openh264enc, no GPL plugins) and the client that checks it.
+  in_c "$1" bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
+    python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+    gstreamer1.0-libav gstreamer1.0-tools jq >/tmp/test-tools.log 2>&1' &&
     in_c -d "$1" bash -c 'python3 /root/rtsp_test_server.py >/root/rtsp.log 2>&1' &&
     sleep 3
 }
@@ -142,6 +144,18 @@ frontend_ok() {
     { QT_QPA_PLATFORM=offscreen timeout 8 reeframe >/dev/null 2>&1; [ $? -eq 124 ]; }'
 }
 
+package_paths_ok() {
+  in_c "$1" bash -c 'files=$(dpkg -L reeframe-backend) &&
+    grep -qx /usr/bin/vms-daemon <<<"$files" &&
+    grep -qx /usr/lib/systemd/system/reeframe.service <<<"$files"'
+}
+
+backend_only_ok() {
+  in_c "$1" bash -c '! dpkg -l reeframe-frontend 2>/dev/null | grep -q "^ii" &&
+    [ ! -e /etc/reeframe/frontend-defaults.json ] && ! command -v reeframe >/dev/null' &&
+    grep -q 'add this site: http://' "$logdir/$1-install--no-desktop.log"
+}
+
 env_hash() { in_c "$1" sha256sum /etc/reeframe/env | cut -d' ' -f1; }
 
 gone() { in_c "$1" bash -c '[ ! -e /etc/reeframe ] && [ ! -e /var/lib/reeframe ] && ! dpkg -l | grep -q reeframe'; }
@@ -159,6 +173,7 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
 
   check "$name: install" run_installer "$c"
   check "$name: service active" in_c "$c" systemctl is-active --quiet reeframe.service
+  check "$name: /usr/bin/vms-daemon and /usr/lib/systemd unit" package_paths_ok "$c"
   check "$name: env, defaults and health" service_ok "$c"
   check "$name: desktop app and libraries" frontend_ok "$c"
   check "$name: test tools" install_test_tools "$c"
@@ -174,6 +189,14 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
   check "$name: data kept after uninstall" in_c "$c" test -f /etc/reeframe/env -a -d /var/lib/reeframe/recordings
   check "$name: purge" run_installer "$c" --purge
   check "$name: nothing left after purge" gone "$c"
+
+  check "$name: --no-desktop install" run_installer "$c" --no-desktop
+  check "$name: --no-desktop service active" in_c "$c" systemctl is-active --quiet reeframe.service
+  check "$name: --no-desktop has no desktop app and shows the LAN address" backend_only_ok "$c"
+  check "$name: --no-desktop video" in_c "$c" bash /root/check_video.sh "$user" "$password"
+  check "$name: --no-desktop uninstall" run_installer "$c" --uninstall
+  check "$name: --no-desktop purge" run_installer "$c" --purge
+  check "$name: --no-desktop nothing left" gone "$c"
 
   if [[ -n $docker_image && ${pair%%:*} == u ]]; then
     in_c "$c" bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io >/tmp/docker.log 2>&1 &&
