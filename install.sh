@@ -52,7 +52,7 @@ NOW_US=0
 ADMIN_USER=""
 ADMIN_PASSWORD=""
 
-C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
+C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_CYAN=""
 CUR_HIDE="" CUR_SHOW="" EL="" CUU1=""
 GRADIENT=()
 ICON_RUN="" ICON_OK="" ICON_WARN="" ICON_FAIL=""
@@ -144,7 +144,7 @@ ui_init() {
     C_RED=$(tput setaf 1)
     C_GREEN=$(tput setaf 2)
     C_YELLOW=$(tput setaf 3)
-    C_BLUE=$(tput setaf 4)
+   
     C_CYAN=$(tput setaf 6)
     CUR_HIDE=$(tput civis 2>/dev/null || true)
     CUR_SHOW=$(tput cnorm 2>/dev/null || true)
@@ -159,7 +159,7 @@ ui_init() {
     fi
   else
     C_RESET=$'\e[0m' C_BOLD=$'\e[1m' C_DIM=$'\e[2m'
-    C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_BLUE=$'\e[34m' C_CYAN=$'\e[36m'
+    C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_CYAN=$'\e[36m'
     CUR_HIDE=$'\e[?25l' CUR_SHOW=$'\e[?25h' EL=$'\e[K' CUU1=$'\e[A'
   fi
   [[ $COLS =~ ^[0-9]+$ ]] || COLS=80
@@ -802,7 +802,7 @@ demo_download() {
   fi
   while ((got < total)); do
     sleep 0.1
-    chunk=$((rate / 10 * (60 + RANDOM % 80) / 100))
+    chunk=$((rate * (60 + RANDOM % 80) / 1000))
     got=$((got + chunk))
     ((got > total)) && got=$total
     progress_tick "$got" "$2"
@@ -832,7 +832,7 @@ demo_main() {
   run_step "Installing backend package" demo_work 2.4 "dpkg -i $backend_pkg (simulated)" || return
   run_step "Generating secrets" demo_work 0.5 "/etc/reeframe/env: kept existing secrets (simulated)" || return
   run_step "Starting reeframe.service" demo_start_service || return
-  run_step "Creating admin account" demo_work 0.8 "POST http://localhost:$BACKEND_PORT/auth/setup user=$ADMIN_USER (simulated)" || return
+  run_step "Creating admin account" demo_work 0.8 "POST http://localhost:$BACKEND_PORT/auth/setup user=$ADMIN_USER password=(${#ADMIN_PASSWORD} characters) (simulated)" || return
   run_step "Installing desktop app" demo_work 2.0 "dpkg -i $frontend_pkg (simulated)" || return
   run_step "Writing desktop app defaults" demo_work 0.4 "/etc/reeframe/frontend-defaults.json (simulated)" || return
 }
