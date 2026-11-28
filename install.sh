@@ -50,6 +50,8 @@ PLAIN=0
 DEMO_FAIL=0
 MODE="install"
 USE_DOCKER=0
+NO_DESKTOP=0
+REMOVED=()
 LOG_FILE=""
 LOG_DEST=""
 LOG_COPY_PENDING=0
@@ -943,7 +945,7 @@ init_log() {
   fi
   LOG_DEST=$LOG_FILE
   log "Reeframe installer $INSTALLER_VERSION, Reeframe $REEFRAME_VERSION"
-  log "Args: mode=$MODE docker=$USE_DOCKER demo=$DEMO plain=$PLAIN demo_fail=$DEMO_FAIL"
+  log "Args: mode=$MODE docker=$USE_DOCKER no_desktop=$NO_DESKTOP demo=$DEMO plain=$PLAIN demo_fail=$DEMO_FAIL"
   log "Host: $(uname -srm), user id $EUID"
   log "Terminal: TERM=${TERM:-unset} stdout_tty=$([[ -t 1 ]] && echo yes || echo no)"
   [[ -n ${REEFRAME_PACKAGES_DIR:-} ]] && log "Packages from local folder: $REEFRAME_PACKAGES_DIR"
@@ -1128,6 +1130,7 @@ verify_packages() {
   if ((!USE_DOCKER)); then
     verify_package backend "$BACKEND_PKG" || return
   fi
+  ((NO_DESKTOP)) && return 0
   verify_package frontend "$FRONTEND_PKG"
 }
 
@@ -1385,6 +1388,8 @@ install_main() {
 
   ui_section "Checking"
   if ((USE_DOCKER)); then STEP_TOTAL=12; else STEP_TOTAL=13; fi
+  # --no-desktop drops the desktop download, defaults and install steps.
+  ((NO_DESKTOP)) && STEP_TOTAL=$((STEP_TOTAL - 3))
   run_step "Checking the system" check_system || return
   run_step "Checking required tools" check_tools || return
 
@@ -1407,8 +1412,10 @@ install_main() {
     run_step --progress "Downloading backend $BACKEND_VERSION" \
       fetch_package backend "$BACKEND_REPO" "$BACKEND_VERSION" "$BACKEND_PKG" || return
   fi
-  run_step --progress "Downloading desktop app $FRONTEND_VERSION" \
-    fetch_package frontend "$FRONTEND_REPO" "$FRONTEND_VERSION" "$FRONTEND_PKG" || return
+  if ((!NO_DESKTOP)); then
+    run_step --progress "Downloading desktop app $FRONTEND_VERSION" \
+      fetch_package frontend "$FRONTEND_REPO" "$FRONTEND_VERSION" "$FRONTEND_PKG" || return
+  fi
   run_step "Verifying checksums" verify_packages || return
   run_step "Updating package lists" update_package_lists || return
   run_step "Writing secrets to $ENV_FILE" write_secrets || return
@@ -1424,6 +1431,10 @@ install_main() {
     run_step "Starting reeframe.service" start_service || return
   fi
   run_step "Creating admin account" create_admin || return
+  if ((NO_DESKTOP)); then
+    log "--no-desktop: skipping the desktop app${FRONTEND_OLD:+ (installed $FRONTEND_OLD is left as it is)}"
+    return 0
+  fi
   run_step "Writing desktop app defaults" write_frontend_defaults || return
   local frontend_title="Installing desktop app $FRONTEND_VERSION"
   if [[ $FRONTEND_OLD == "$FRONTEND_VERSION" ]]; then
@@ -1470,6 +1481,7 @@ remove_container() {
         return 1
       }
       echo "Removed container $DOCKER_CONTAINER"
+      REMOVED+=("backend container")
       ;;
     2) step_warn "Left the container '$DOCKER_CONTAINER' alone; this installer did not create it" ;;
     *) echo "No backend container" ;;
@@ -1491,6 +1503,13 @@ remove_packages() {
     STEP_ERROR="apt-get remove ${pkgs[*]} failed"
     return 1
   }
+  local p
+  for p in "${pkgs[@]}"; do
+    case $p in
+      reeframe-backend) REMOVED+=("backend package") ;;
+      reeframe-frontend) REMOVED+=("desktop app") ;;
+    esac
+  done
 }
 
 delete_data() {
@@ -1506,6 +1525,7 @@ delete_data() {
     STEP_ERROR="Could not delete $DATA_DIR and $ETC_DIR"
     return 1
   }
+  REMOVED+=("$DATA_DIR" "$ETC_DIR")
   echo "Deleted $DATA_DIR and $ETC_DIR"
 }
 
@@ -1527,9 +1547,14 @@ uninstall_main() {
 
 local_ip() {
   REPLY=""
-  command -v hostname >/dev/null 2>&1 || return 0
-  local ips
-  ips=$(hostname -I 2>/dev/null) || return 0
+  local ips=""
+  if command -v hostname >/dev/null 2>&1; then
+    ips=$(hostname -I 2>/dev/null) || ips=""
+  fi
+  if [[ -z ${ips// /} ]] && command -v ip >/dev/null 2>&1; then
+    ips=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1) }')
+  fi
+  ips=${ips# }
   REPLY=${ips%% *}
 }
 
@@ -1540,12 +1565,17 @@ show_summary() {
   local -a rows=()
 
   if [[ $MODE != install ]]; then
+    local removed="nothing; Reeframe was not installed"
+    if ((${#REMOVED[@]})); then
+      printf -v removed '%s, ' "${REMOVED[@]}"
+      removed=${removed%, }
+    fi
     if [[ $MODE == purge ]]; then
       title="Reeframe is removed, data deleted"
-      rows+=($'Removed\t'"backend, desktop app, $DATA_DIR, $ETC_DIR")
+      rows+=($'Removed\t'"$removed")
     else
       title="Reeframe is removed"
-      rows+=($'Removed\t'"backend and desktop app")
+      rows+=($'Removed\t'"$removed")
       rows+=($'Kept\t'"$DATA_DIR (database, recordings)")
       rows+=($'\t'"$ETC_DIR (secrets, settings)")
       rows+=($'\t'"Delete them with: bash install.sh --purge")
@@ -1559,14 +1589,23 @@ show_summary() {
 
   rows+=($'Address\t'"$API_URL")
   local_ip
-  [[ -n $REPLY ]] && rows+=($'\t'"http://$REPLY:$BACKEND_PORT (local network)")
+  local lan_url="http://<this machine's address>:$BACKEND_PORT"
+  if [[ -n $REPLY ]]; then
+    lan_url="http://$REPLY:$BACKEND_PORT"
+    rows+=($'\t'"$lan_url (local network)")
+  fi
   case $ADMIN_RESULT in
     created) rows+=($'Admin\t'"$ADMIN_USER") ;;
     existing) rows+=($'Admin\t'"an admin already existed; sign in with it") ;;
     *) rows+=($'Admin\t'"$ADMIN_USER") ;;
   esac
-  rows+=($'Open app\t'"Start \"Reeframe\" from your applications menu,")
-  rows+=($'\t'"or run: reeframe")
+  if ((NO_DESKTOP)); then
+    rows+=($'Connect\t'"From another PC, open the Reeframe app and")
+    rows+=($'\t'"add this site: $lan_url")
+  else
+    rows+=($'Open app\t'"Start \"Reeframe\" from your applications menu,")
+    rows+=($'\t'"or run: reeframe")
+  fi
   if ((DEMO)); then
     rows+=($'Service\t'"systemctl status reeframe")
   elif ((USE_DOCKER)); then
@@ -1622,6 +1661,7 @@ secrets and data are kept.
 
 Options:
   --docker          Run the backend in Docker ($DOCKER_IMAGE)
+  --no-desktop      Install only the backend, without the desktop app
   --uninstall       Remove the backend and the desktop app, keep data
   --purge           Also delete $DATA_DIR and $ETC_DIR (asks first)
   --plain           No colours, animation or cursor movement
@@ -1653,6 +1693,7 @@ parse_args() {
   while (($#)); do
     case $1 in
       --docker) USE_DOCKER=1 ;;
+      --no-desktop) NO_DESKTOP=1 ;;
       --uninstall) MODE="uninstall" ;;
       --purge) MODE="purge" ;;
       --demo) DEMO=1 ;;
