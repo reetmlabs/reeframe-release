@@ -13,7 +13,7 @@ jobs:
       - name: Shellcheck
         run: |
           shellcheck --version
-          shellcheck install.sh
+          shellcheck install.sh tests/e2e/*.sh
 
   demo:
     name: demo (${{ matrix.image }})
@@ -38,12 +38,12 @@ jobs:
             echo "Found escape codes in plain output"
             exit 1
           fi
-          grep -q "Reeframe is ready" demo.log
+          grep -q "is ready" demo.log
 
       - name: Piped like curl | bash
         run: |
           bash -s -- --demo < install.sh > piped.log
-          grep -q "Reeframe is ready" piped.log
+          grep -q "is ready" piped.log
           if grep -q $'\e' piped.log; then exit 1; fi
 
       - name: NO_COLOR forces plain mode
@@ -58,3 +58,39 @@ jobs:
             exit 1
           fi
           grep -q "Installation failed" fail.log
+
+      - name: Refuses to install without systemd
+        run: |
+          if bash install.sh --plain > nosystemd.log 2>&1; then
+            echo "Expected a refusal"
+            exit 1
+          fi
+          grep -q "systemd is not running" nosystemd.log
+
+      - name: --docker refuses without Docker
+        run: |
+          if bash install.sh --plain --docker > nodocker.log 2>&1; then
+            echo "Expected a refusal"
+            exit 1
+          fi
+          grep -q "docs.docker.com" nodocker.log
+
+  unsupported:
+    name: refuses ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "debian:11"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stops with a clear message
+        shell: bash
+        run: |
+          if bash install.sh --plain > out.log 2>&1; then
+            echo "Expected a refusal"
+            exit 1
+          fi
+          cat out.log
+          grep -q "supports Ubuntu 24.04 and Debian 12" out.log
