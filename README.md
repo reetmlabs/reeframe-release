@@ -8,25 +8,68 @@ Installer for Reeframe: the backend service and the desktop app.
 curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
 ```
 
-The installer is still in preview. Right now it only has a demo mode, which
-walks through every step without changing anything on your computer:
+Supported: Ubuntu 24.04 and Debian 12 on x86_64. The installer uses the
+prebuilt packages from the GitHub releases of
+[reeframe-backend](https://github.com/reetmlabs/reeframe-backend) and
+[reeframe-frontend](https://github.com/reetmlabs/reeframe-frontend) and checks
+each download against the release's `SHA256SUMS`.
+
+It runs as a normal user and asks for sudo once (or runs directly as root). It:
+
+1. writes `/etc/reeframe/env` with `VMS_ENCRYPTION_KEY` and
+   `VMS_AUTH__JWT_SECRET` (root only, generated once and never replaced),
+2. installs the backend package and starts `reeframe.service`,
+3. creates the admin account you enter (skipped if one exists),
+4. writes `/etc/reeframe/frontend-defaults.json`, so the desktop app lists
+   this computer as a site,
+5. installs the desktop app (`reeframe`, or "Reeframe" in the menu).
+
+The backend listens on all interfaces, port 8080 for the API and 8554 for
+RTSP, so other computers on your network can reach it.
+
+Run the installer again to upgrade to the versions pinned in `install.sh`.
+Secrets, the database and recordings are kept. The log is
+`/var/log/reeframe-install.log`.
+
+To pass options through `curl | bash`, use `bash -s --`:
 
 ```sh
-bash install.sh --demo
+curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --docker
 ```
-
-Useful options:
 
 | Option | What it does |
 | --- | --- |
-| `--demo` | Run the installer without changing the system |
-| `--demo-fail N` | With `--demo`, make step N fail to see the error view |
+| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. |
+| `--uninstall` | Remove the backend (package or container) and the desktop app. Data and secrets stay. |
+| `--purge` | Also delete `/var/lib/reeframe` and `/etc/reeframe`, after you type `delete` |
 | `--plain` | No colours, animation or cursor movement |
+| `--demo` | Walk through the installer without changing anything |
 | `--help` | List all options |
 
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
-or when `NO_COLOR` is set. Every run writes a log file and prints its path
-at the end.
+or when `NO_COLOR` is set.
 
-To skip the password prompt, set `REEFRAME_ADMIN_USER` and
-`REEFRAME_ADMIN_PASSWORD` (at least 8 characters).
+For unattended installs, set `REEFRAME_ADMIN_USER` and
+`REEFRAME_ADMIN_PASSWORD` (at least 8 characters). `REEFRAME_CONFIRM_PURGE=yes`
+confirms `--purge` without asking.
+
+## Testing
+
+These options exist for testing packages before they are released:
+
+- `REEFRAME_PACKAGES_DIR=<dir>` takes the `.deb` files and checksums from a
+  local folder instead of GitHub. Every `SHA256SUMS*` file in it is read, so
+  the backend and frontend sums can sit side by side (for example
+  `SHA256SUMS` and `SHA256SUMS.frontend`).
+- `REEFRAME_DOCKER_IMAGE=<image>` uses another image with `--docker`.
+
+`tests/e2e/run.sh` is the release check. It starts disposable Ubuntu 24.04
+and Debian 12 containers running systemd, installs in each, adds an RTSP test
+camera and checks that video arrives through the API and the restream, then
+tests a re-run, `--uninstall` and `--purge`. With `--docker-image` it tests
+`--docker` too. It needs Docker on the host and at least 30 GB free.
+
+```sh
+tests/e2e/run.sh --packages ./packages --docker-image <image>
+tests/e2e/run.sh   # against the pinned GitHub releases
+```
