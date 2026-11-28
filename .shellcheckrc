@@ -1,0 +1,3 @@
+# Commands run through sh -c, bash -c and docker exec use single quotes on
+# purpose: they expand inside that shell, not here.
+disable=SC2016
