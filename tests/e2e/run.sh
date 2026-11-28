@@ -150,10 +150,10 @@ package_paths_ok() {
     grep -qx /usr/lib/systemd/system/reeframe.service <<<"$files"'
 }
 
-backend_only_ok() {
+backend_only_ok() { # container log-suffix
   in_c "$1" bash -c '! dpkg -l reeframe-frontend 2>/dev/null | grep -q "^ii" &&
     [ ! -e /etc/reeframe/frontend-defaults.json ] && ! command -v reeframe >/dev/null' &&
-    grep -q 'add this site: http://' "$logdir/$1-install--no-desktop.log"
+    grep -q 'add this site: http://' "$logdir/$1-install$2.log"
 }
 
 env_hash() { in_c "$1" sha256sum /etc/reeframe/env | cut -d' ' -f1; }
@@ -192,7 +192,7 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
 
   check "$name: --no-desktop install" run_installer "$c" --no-desktop
   check "$name: --no-desktop service active" in_c "$c" systemctl is-active --quiet reeframe.service
-  check "$name: --no-desktop has no desktop app and shows the LAN address" backend_only_ok "$c"
+  check "$name: --no-desktop has no desktop app and shows the LAN address" backend_only_ok "$c" --no-desktop
   check "$name: --no-desktop video" in_c "$c" bash /root/check_video.sh "$user" "$password"
   check "$name: --no-desktop uninstall" run_installer "$c" --uninstall
   check "$name: --no-desktop purge" run_installer "$c" --purge
@@ -219,6 +219,13 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
       in_c "$c" bash -c '! docker inspect reeframe >/dev/null 2>&1'
     check "$name: --docker purge" run_installer "$c" --purge
     check "$name: --docker nothing left" gone "$c"
+
+    check "$name: --docker --no-desktop install" run_installer "$c" --docker --no-desktop
+    check "$name: --docker --no-desktop has no desktop app and shows the LAN address" \
+      backend_only_ok "$c" --docker--no-desktop
+    check "$name: --docker --no-desktop video" in_c "$c" bash /root/check_video.sh "$user" "$password"
+    check "$name: --docker --no-desktop purge" run_installer "$c" --purge
+    check "$name: --docker --no-desktop nothing left" gone "$c"
   fi
 done
 
