@@ -5,8 +5,11 @@
 # installer in each as a normal user with sudo, and checks: the service is
 # active, login works, a test camera's video arrives through the API and the
 # RTSP restream, the desktop app and its libraries resolve, a re-run keeps the
-# secrets, then --uninstall and --purge. With --docker-image it also tests
-# --docker in the Ubuntu container.
+# secrets, then --uninstall and --purge, an upgrade from the published
+# backend 0.2.0 .deb, and --no-desktop. With --docker-image it also tests
+# --docker in the Ubuntu container; it sets REEFRAME_TEST_ALLOW_DOCKER=1,
+# so --docker is tested even while the pinned version is below
+# DOCKER_MIN_VERSION.
 #
 # Usage:
 #   tests/e2e/run.sh [--packages DIR] [--docker-image IMAGE] [--keep]
@@ -36,6 +39,14 @@ password="e2e-pass-$RANDOM-$RANDOM"
 results=()
 failed=0
 
+# Upgrade test: the published 0.2.0 backend. Its release has no SHA256SUMS,
+# so the checksum (from the GitHub release asset digest) is pinned here.
+old_deb="reeframe-backend_0.2.0_amd64.deb"
+old_url="https://github.com/reetmlabs/reeframe-backend/releases/download/v0.2.0/$old_deb"
+old_sha256="01dd2951aef8f2e8552a5a9c619a317b9ed2827cbab5abc40946c7a9a4cccc52"
+old_user="olduser"
+old_password="old-pass-$RANDOM-$RANDOM"
+
 while (($#)); do
   case $1 in
     --packages) packages=$(cd "$2" && pwd); shift ;;
@@ -57,7 +68,7 @@ fi
 
 record() { # status name
   results+=("$1  $2")
-  [[ $1 == PASS ]] || failed=1
+  [[ $1 == PASS || $1 == SKIP ]] || failed=1
   echo "== $1: $2"
 }
 
@@ -114,7 +125,7 @@ run_installer() { # container args...
   shift
   local -a env=(-e REEFRAME_ADMIN_USER="$user" -e REEFRAME_ADMIN_PASSWORD="$password")
   [[ -n $packages ]] && env+=(-e REEFRAME_PACKAGES_DIR=/pkgs)
-  [[ -n $docker_image ]] && env+=(-e REEFRAME_DOCKER_IMAGE="$docker_image")
+  [[ -n $docker_image ]] && env+=(-e REEFRAME_DOCKER_IMAGE="$docker_image" -e REEFRAME_TEST_ALLOW_DOCKER=1)
   docker exec -u tester -w /home/tester "${env[@]}" -e REEFRAME_CONFIRM_PURGE=yes \
     "$c" bash install.sh --plain "$@" >"$logdir/$c-install$(printf '%s' "$@" | tr -c '[:lower:]' '-').log" 2>&1
 }
@@ -156,6 +167,47 @@ backend_only_ok() { # container log-suffix
     grep -q 'add this site: http://' "$logdir/$1-install$2.log"
 }
 
+fetch_old_deb() {
+  curl -fsSL -o "$logdir/$old_deb" "$old_url" &&
+    echo "$old_sha256  $logdir/$old_deb" | sha256sum -c --status
+}
+
+# Install backend 0.2.0 the way its README described: secrets in the env
+# file, the .deb, then the first admin through /auth/setup.
+install_old_backend() { # container
+  docker cp "$logdir/$old_deb" "$1:/root/$old_deb" &&
+    in_c -e OLD_USER="$old_user" -e OLD_PASSWORD="$old_password" -e DEB="/root/$old_deb" "$1" bash -c '
+      install -d -m 0755 /etc/reeframe
+      (umask 077
+        echo "VMS_ENCRYPTION_KEY=$(head -c 32 /dev/urandom | base64)" >/etc/reeframe/env
+        echo "VMS_AUTH__JWT_SECRET=$(head -c 32 /dev/urandom | base64)" >>/etc/reeframe/env)
+      apt-get update -q >/tmp/old-install.log 2>&1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$DEB" >>/tmp/old-install.log 2>&1 || exit 1
+      [ "$(dpkg-query -W -f="\${Version}" reeframe-backend)" = 0.2.0 ] || exit 1
+      for _ in $(seq 1 60); do curl -fsS localhost:8080/health >/dev/null 2>&1 && break; sleep 1; done
+      code=$(curl -s -o /dev/null -w "%{http_code}" -X POST localhost:8080/auth/setup \
+        -H "content-type: application/json" \
+        -d "{\"username\":\"$OLD_USER\",\"password\":\"$OLD_PASSWORD\"}")
+      [ "$code" = 200 ]'
+}
+
+old_admin_login() {
+  in_c -e OLD_USER="$old_user" -e OLD_PASSWORD="$old_password" "$1" bash -c '
+    [ "$(curl -s -o /dev/null -w "%{http_code}" -X POST localhost:8080/auth/login \
+      -H "content-type: application/json" \
+      -d "{\"username\":\"$OLD_USER\",\"password\":\"$OLD_PASSWORD\"}")" = 200 ]'
+}
+
+old_paths_gone() {
+  in_c "$1" bash -c '[ ! -e /usr/local/bin/vms-daemon ] && [ ! -e /etc/systemd/system/reeframe.service ]'
+}
+
+unit_from_usr_lib() {
+  in_c "$1" bash -c 'systemctl is-enabled --quiet reeframe.service &&
+    [ "$(systemctl show -p FragmentPath --value reeframe.service)" = /usr/lib/systemd/system/reeframe.service ] &&
+    [ "$(readlink /etc/systemd/system/multi-user.target.wants/reeframe.service)" = /usr/lib/systemd/system/reeframe.service ]'
+}
+
 env_hash() { in_c "$1" sha256sum /etc/reeframe/env | cut -d' ' -f1; }
 
 gone() { in_c "$1" bash -c '[ ! -e /etc/reeframe ] && [ ! -e /var/lib/reeframe ] && ! dpkg -l | grep -q reeframe'; }
@@ -163,6 +215,7 @@ gone() { in_c "$1" bash -c '[ ! -e /etc/reeframe ] && [ ! -e /var/lib/reeframe ]
 logdir=$(mktemp -d "${TMPDIR:-/tmp}/rfr-e2e-logs.XXXXXX")
 echo "Logs: $logdir"
 
+check "download and verify backend $old_deb" fetch_old_deb
 check "build test images" build_image ubuntu:24.04 rfr-e2e/ubuntu2404
 check "build test images (debian)" build_image debian:12 rfr-e2e/debian12
 
@@ -189,6 +242,24 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
   check "$name: data kept after uninstall" in_c "$c" test -f /etc/reeframe/env -a -d /var/lib/reeframe/recordings
   check "$name: purge" run_installer "$c" --purge
   check "$name: nothing left after purge" gone "$c"
+
+  # Upgrade from the published 0.2.0 package.
+  if install_old_backend "$c"; then
+    record PASS "$name: backend 0.2.0 installed with an admin and secrets"
+    before=$(env_hash "$c")
+    check "$name: upgrade 0.2.0 to $(sed -n 's/^BACKEND_VERSION="\(.*\)"$/\1/p' "$repo/install.sh")" \
+      run_installer "$c"
+    check "$name: upgrade kept the secrets" test "$before" = "$(env_hash "$c")"
+    check "$name: upgrade, old admin logs in" old_admin_login "$c"
+    check "$name: upgrade removed /usr/local/bin/vms-daemon and /etc/systemd unit" old_paths_gone "$c"
+    check "$name: upgrade, unit enabled from /usr/lib/systemd/system" unit_from_usr_lib "$c"
+    check "$name: upgrade, service active" in_c "$c" systemctl is-active --quiet reeframe.service
+    check "$name: upgrade, video" in_c "$c" bash /root/check_video.sh "$old_user" "$old_password"
+  else
+    record SKIP "$name: backend 0.2.0 does not install here ($(in_c "$c" tail -n 3 /tmp/old-install.log 2>/dev/null | tr '\n' ' '))"
+  fi
+  check "$name: purge after the upgrade test" run_installer "$c" --purge
+  check "$name: nothing left after the upgrade test" gone "$c"
 
   check "$name: --no-desktop install" run_installer "$c" --no-desktop
   check "$name: --no-desktop service active" in_c "$c" systemctl is-active --quiet reeframe.service
