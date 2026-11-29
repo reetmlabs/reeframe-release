@@ -31,6 +31,10 @@ DOCKER_IMAGE="ghcr.io/reetmlabs/reeframe-backend:$BACKEND_VERSION"
 DOCKER_CONTAINER="reeframe"
 DOCKER_LABEL="io.reeframe.installer"
 DOCKER_DOCS="https://docs.docker.com/engine/install/"
+# --docker installs need at least this backend version. The image is
+# published from 0.4.0; until BACKEND_VERSION reaches it, --docker stops
+# early and points to the package install.
+DOCKER_MIN_VERSION="0.4.0"
 
 BACKEND_PORT=8080
 API_URL="http://localhost:$BACKEND_PORT"
@@ -1646,6 +1650,26 @@ show_failure() {
 # Command line
 # ---------------------------------------------------------------------------
 
+# True when version $1 is lower than version $2.
+version_lt() {
+  [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1) == "$1" ]]
+}
+
+# --docker is available once BACKEND_VERSION reaches DOCKER_MIN_VERSION.
+# REEFRAME_TEST_ALLOW_DOCKER=1 skips this check, for the end-to-end tests.
+docker_gate() {
+  ((USE_DOCKER)) && [[ $MODE == install ]] && ((!DEMO)) || return 0
+  [[ ${REEFRAME_TEST_ALLOW_DOCKER:-} == 1 ]] && {
+    log "REEFRAME_TEST_ALLOW_DOCKER=1: Docker version check skipped"
+    return 0
+  }
+  version_lt "$BACKEND_VERSION" "$DOCKER_MIN_VERSION" || return 0
+  log "--docker refused: $BACKEND_VERSION is below $DOCKER_MIN_VERSION"
+  ui_error "The Docker install is available from Reeframe $DOCKER_MIN_VERSION. This installer sets up $REEFRAME_VERSION."
+  ui_note "For now, install the packages: run the installer without --docker."
+  exit 2
+}
+
 usage() {
   cat <<EOF
 Reeframe installer $INSTALLER_VERSION (Reeframe $REEFRAME_VERSION)
@@ -1660,7 +1684,8 @@ Supported: Ubuntu 24.04 and Debian 12 on x86_64. Run it again to upgrade;
 secrets and data are kept.
 
 Options:
-  --docker          Run the backend in Docker ($DOCKER_IMAGE)
+  --docker          Run the backend in Docker (available from Reeframe
+                    $DOCKER_MIN_VERSION; this installer sets up $REEFRAME_VERSION)
   --no-desktop      Install only the backend, without the desktop app
   --uninstall       Remove the backend and the desktop app, keep data
   --purge           Also delete $DATA_DIR and $ETC_DIR (asks first)
@@ -1682,6 +1707,8 @@ Testing:
   REEFRAME_PACKAGES_DIR
                     Take the .deb files and SHA256SUMS* from this folder
                     instead of GitHub Releases
+  REEFRAME_TEST_ALLOW_DOCKER=1
+                    Allow --docker before Reeframe $DOCKER_MIN_VERSION
   REEFRAME_DOCKER_IMAGE
                     Use this image with --docker instead of the pinned one
   REEFRAME_DEMO_URL With --demo, really download this URL in the first
@@ -1737,6 +1764,7 @@ main() {
   now_us
   RUN_START=$NOW_US
   ui_banner
+  docker_gate
   if ((DEMO)); then
     if ((PLAIN)); then
       printf 'Log file: %s\n' "$LOG_FILE"
