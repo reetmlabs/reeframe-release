@@ -202,10 +202,13 @@ old_paths_gone() {
   in_c "$1" bash -c '[ ! -e /usr/local/bin/vms-daemon ] && [ ! -e /etc/systemd/system/reeframe.service ]'
 }
 
+# Debian 12's systemd names /lib/systemd/system, which is /usr/lib through
+# the merged-/usr link, so compare resolved paths.
 unit_from_usr_lib() {
-  in_c "$1" bash -c 'systemctl is-enabled --quiet reeframe.service &&
-    [ "$(systemctl show -p FragmentPath --value reeframe.service)" = /usr/lib/systemd/system/reeframe.service ] &&
-    [ "$(readlink /etc/systemd/system/multi-user.target.wants/reeframe.service)" = /usr/lib/systemd/system/reeframe.service ]'
+  in_c "$1" bash -c 'unit=/usr/lib/systemd/system/reeframe.service
+    systemctl is-enabled --quiet reeframe.service &&
+    [ "$(readlink -f "$(systemctl show -p FragmentPath --value reeframe.service)")" = "$unit" ] &&
+    [ "$(readlink -f /etc/systemd/system/multi-user.target.wants/reeframe.service)" = "$unit" ]'
 }
 
 env_hash() { in_c "$1" sha256sum /etc/reeframe/env | cut -d' ' -f1; }
