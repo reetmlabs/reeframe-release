@@ -67,9 +67,18 @@ jobs:
           fi
           grep -q "systemd is not running" nosystemd.log
 
+      - name: --docker waits for the pinned version to reach DOCKER_MIN_VERSION
+        run: |
+          if bash install.sh --plain --docker > gate.log 2>&1; then
+            echo "Expected a refusal"
+            exit 1
+          fi
+          cat gate.log
+          grep -q "The Docker install is available from Reeframe" gate.log
+
       - name: --docker refuses without Docker
         run: |
-          if bash install.sh --plain --docker > nodocker.log 2>&1; then
+          if REEFRAME_TEST_ALLOW_DOCKER=1 bash install.sh --plain --docker > nodocker.log 2>&1; then
             echo "Expected a refusal"
             exit 1
           fi

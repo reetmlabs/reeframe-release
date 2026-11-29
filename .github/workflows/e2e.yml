@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       docker:
-        description: Also test --docker with the pinned image
+        description: Also test --docker with the pinned image (published from 0.4.0)
         type: boolean
-        default: true
+        default: false
 
 jobs:
   e2e:
