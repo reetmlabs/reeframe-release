@@ -36,18 +36,23 @@ Secrets, the database and recordings are kept. The log is
 To pass options through `curl | bash`, use `bash -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --docker
+curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --no-desktop
 ```
 
 | Option | What it does |
 | --- | --- |
-| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. |
+| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Available from Reeframe 0.4.0; see below. |
 | `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `http://<this machine's LAN address>:8080`; the summary prints that address. |
 | `--uninstall` | Remove whatever is installed: the backend (package or container) and the desktop app. Data and secrets stay. |
 | `--purge` | Also delete `/var/lib/reeframe` and `/etc/reeframe`, after you type `delete` |
 | `--plain` | No colours, animation or cursor movement |
 | `--demo` | Walk through the installer without changing anything |
 | `--help` | List all options |
+
+Reeframe 0.3.0 ships only the `.deb` packages, and the Docker image is
+published from 0.4.0. Until then `--docker` stops right away and points to the
+package install. The installer turns it on once `BACKEND_VERSION` reaches
+`DOCKER_MIN_VERSION`, both at the top of `install.sh`.
 
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
@@ -65,12 +70,15 @@ These options exist for testing packages before they are released:
   the backend and frontend sums can sit side by side (for example
   `SHA256SUMS` and `SHA256SUMS.frontend`).
 - `REEFRAME_DOCKER_IMAGE=<image>` uses another image with `--docker`.
+- `REEFRAME_TEST_ALLOW_DOCKER=1` allows `--docker` while the pinned version is
+  below `DOCKER_MIN_VERSION`, so the Docker path can be tested before 0.4.0.
 
 `tests/e2e/run.sh` is the release check. It starts disposable Ubuntu 24.04
 and Debian 12 containers running systemd, installs in each, adds an RTSP test
 camera and checks that video arrives through the API and the restream, then
-tests a re-run, `--uninstall`, `--purge` and a `--no-desktop` install. With
-`--docker-image` it tests `--docker` too. It needs Docker on the host and at least 30 GB free.
+tests a re-run, `--uninstall`, `--purge`, an upgrade from the published backend
+0.2.0 `.deb` and a `--no-desktop` install. With `--docker-image` it tests
+`--docker` too, using `REEFRAME_TEST_ALLOW_DOCKER=1`. It needs Docker on the host and at least 30 GB free.
 
 ```sh
 tests/e2e/run.sh --packages ./packages --docker-image <image>
