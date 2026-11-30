@@ -14,7 +14,7 @@ prebuilt packages from the GitHub releases of
 [reeframe-frontend](https://github.com/reetmlabs/reeframe-frontend) and checks
 each download against the release's `SHA256SUMS`.
 
-It runs as a normal user and asks for sudo once (or runs directly as root). It:
+It runs as a normal user and asks for sudo once (or runs directly as root). By default it:
 
 1. writes `/etc/reeframe/env` with `VMS_ENCRYPTION_KEY` and
    `VMS_AUTH__JWT_SECRET` (root only, generated once and never replaced),
@@ -23,6 +23,8 @@ It runs as a normal user and asks for sudo once (or runs directly as root). It:
 4. writes `/etc/reeframe/frontend-defaults.json`, so the desktop app lists
    this computer as a site,
 5. installs the desktop app (`reeframe`, or "Reeframe" in the menu).
+
+With `--no-desktop` it stops after step 3.
 
 The backend listens on all interfaces, port 8080 for the API and 8554 for
 RTSP, so other computers on your network can reach it.
@@ -34,17 +36,23 @@ Secrets, the database and recordings are kept. The log is
 To pass options through `curl | bash`, use `bash -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --docker
+curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --no-desktop
 ```
 
 | Option | What it does |
 | --- | --- |
-| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. |
-| `--uninstall` | Remove the backend (package or container) and the desktop app. Data and secrets stay. |
+| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Available from Reeframe 0.4.0; see below. |
+| `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `http://<this machine's LAN address>:8080`; the summary prints that address. |
+| `--uninstall` | Remove whatever is installed: the backend (package or container) and the desktop app. Data and secrets stay. |
 | `--purge` | Also delete `/var/lib/reeframe` and `/etc/reeframe`, after you type `delete` |
 | `--plain` | No colours, animation or cursor movement |
 | `--demo` | Walk through the installer without changing anything |
 | `--help` | List all options |
+
+Reeframe 0.3.0 ships only the `.deb` packages, and the Docker image is
+published from 0.4.0. Until then `--docker` stops right away and points to the
+package install. The installer turns it on once `BACKEND_VERSION` reaches
+`DOCKER_MIN_VERSION`, both at the top of `install.sh`.
 
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
@@ -62,14 +70,34 @@ These options exist for testing packages before they are released:
   the backend and frontend sums can sit side by side (for example
   `SHA256SUMS` and `SHA256SUMS.frontend`).
 - `REEFRAME_DOCKER_IMAGE=<image>` uses another image with `--docker`.
+- `REEFRAME_TEST_ALLOW_DOCKER=1` allows `--docker` while the pinned version is
+  below `DOCKER_MIN_VERSION`, so the Docker path can be tested before 0.4.0.
 
 `tests/e2e/run.sh` is the release check. It starts disposable Ubuntu 24.04
 and Debian 12 containers running systemd, installs in each, adds an RTSP test
 camera and checks that video arrives through the API and the restream, then
-tests a re-run, `--uninstall` and `--purge`. With `--docker-image` it tests
-`--docker` too. It needs Docker on the host and at least 30 GB free.
+tests a re-run, `--uninstall`, `--purge`, an upgrade from the published backend
+0.2.0 `.deb` and a `--no-desktop` install. With `--docker-image` it tests
+`--docker` too, using `REEFRAME_TEST_ALLOW_DOCKER=1`. It needs Docker on the host and at least 30 GB free.
 
 ```sh
 tests/e2e/run.sh --packages ./packages --docker-image <image>
 tests/e2e/run.sh   # against the pinned GitHub releases
 ```
+
+### Test camera
+
+`tests/e2e/rtsp_test_server.py` serves a moving test pattern at
+`rtsp://<host>:8556/test`. It encodes with `openh264enc`, so it needs no GPL
+plugins (no `gstreamer1.0-plugins-ugly`). The packages have the same names on
+Ubuntu 24.04 and Debian 12:
+
+```sh
+sudo apt install python3-gi gir1.2-gst-rtsp-server-1.0 \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+python3 tests/e2e/rtsp_test_server.py
+```
+
+To see it in the desktop app, add a camera with that URL and open live view.
+The end-to-end check also installs `gstreamer1.0-libav`, `gstreamer1.0-tools`
+and `jq` to decode the restream and read the API.
