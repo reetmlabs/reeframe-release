@@ -85,6 +85,10 @@ tests/e2e/run.sh --packages ./packages --docker-image <image>
 tests/e2e/run.sh   # against the pinned GitHub releases
 ```
 
+`local-stack/stack.sh` runs the backend, the Coordinator and the desktop app
+from source checkouts on one machine, for manual tests with real cameras; see
+[local-stack/README.md](local-stack/README.md).
+
 ### Test camera
 
 `tests/e2e/rtsp_test_server.py` serves a moving test pattern at
