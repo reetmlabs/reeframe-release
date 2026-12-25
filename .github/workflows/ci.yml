@@ -13,7 +13,8 @@ jobs:
       - name: Shellcheck
         run: |
           shellcheck --version
-          shellcheck install.sh tests/e2e/*.sh
+          shellcheck install.sh tests/e2e/*.sh local-stack/*.sh
+          python3 -m py_compile local-stack/tls_proxy.py
 
   demo:
     name: demo (${{ matrix.image }})
