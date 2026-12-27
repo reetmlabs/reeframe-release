@@ -819,7 +819,7 @@ demo_check_system() {
   demo_work 0.8 || return
   case "$id:$version:$DETECTED_ARCH" in
     ubuntu:24.04:x86_64 | debian:12:x86_64) ;;
-    *) step_warn "Found $DETECTED_OS on $DETECTED_ARCH; the installer supports Ubuntu 24.04 and Debian 12 on x86_64" ;;
+    *) step_warn "Found $DETECTED_OS on $DETECTED_ARCH; the installer supports Ubuntu 24.04 and Debian 12 (with --docker) on x86_64" ;;
   esac
 }
 
@@ -994,9 +994,15 @@ check_system() {
   echo "OS: ${OS_PRETTY:-unknown} (ID=$OS_ID VERSION_ID=$OS_VERSION), arch: $OS_ARCH"
   case "$OS_ID:$OS_VERSION" in
     ubuntu:24.04) OS_TAG="ubuntu24.04" ;;
-    debian:12) OS_TAG="debian12" ;;
+    debian:12)
+      if ((!USE_DOCKER)); then
+        STEP_ERROR="The backend package needs glibc 2.38, which Debian 12 lacks. Use --docker on Debian 12"
+        return 1
+      fi
+      OS_TAG="debian12"
+      ;;
     *)
-      STEP_ERROR="Reeframe supports Ubuntu 24.04 and Debian 12; this computer runs ${OS_PRETTY:-an unknown system}"
+      STEP_ERROR="Reeframe supports Ubuntu 24.04 and Debian 12 (Debian 12 only with --docker); this computer runs ${OS_PRETTY:-an unknown system}"
       return 1
       ;;
   esac
@@ -1666,7 +1672,29 @@ docker_gate() {
   version_lt "$BACKEND_VERSION" "$DOCKER_MIN_VERSION" || return 0
   log "--docker refused: $BACKEND_VERSION is below $DOCKER_MIN_VERSION"
   ui_error "The Docker install is available from Reeframe $DOCKER_MIN_VERSION. This installer sets up $REEFRAME_VERSION."
-  ui_note "For now, install the packages: run the installer without --docker."
+  if is_debian12; then
+    ui_note "Debian 12 can only use the Docker install. Until $DOCKER_MIN_VERSION, use Ubuntu 24.04 for this release."
+  else
+    ui_note "For now, install the packages: run the installer without --docker."
+  fi
+  exit 2
+}
+
+is_debian12() {
+  read_os_release
+  [[ ${OS_ID:-}:${OS_VERSION:-} == debian:12 ]]
+}
+
+# The backend package needs glibc 2.38 (from the reeflow SDK), and Debian 12
+# has 2.36, so Debian 12 gets the backend only through --docker.
+debian12_gate() {
+  ((!USE_DOCKER)) && [[ $MODE == install ]] && ((!DEMO)) || return 0
+  is_debian12 || return 0
+  log "native install refused on Debian 12: the backend package needs glibc 2.38"
+  ui_error "The Reeframe backend package needs glibc 2.38 or newer. Debian 12 has glibc 2.36, so the package cannot run here."
+  ui_note "On Debian 12, run the backend in Docker instead: install.sh --docker (available from Reeframe $DOCKER_MIN_VERSION)."
+  ui_note "curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --docker"
+  ui_note "Ubuntu 24.04 runs the package directly."
   exit 2
 }
 
@@ -1680,8 +1708,9 @@ Usage:
   bash install.sh [options]
 
 Installs or upgrades the backend (reeframe.service) and the desktop app.
-Supported: Ubuntu 24.04 and Debian 12 on x86_64. Run it again to upgrade;
-secrets and data are kept.
+Supported: Ubuntu 24.04 on x86_64, and Debian 12 on x86_64 with --docker
+(the backend package needs glibc 2.38). Run it again to upgrade; secrets
+and data are kept.
 
 Options:
   --docker          Run the backend in Docker (available from Reeframe
@@ -1765,6 +1794,7 @@ main() {
   RUN_START=$NOW_US
   ui_banner
   docker_gate
+  debian12_gate
   if ((DEMO)); then
     if ((PLAIN)); then
       printf 'Log file: %s\n' "$LOG_FILE"
