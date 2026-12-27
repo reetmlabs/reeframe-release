@@ -8,7 +8,8 @@ Installer for Reeframe: the backend service and the desktop app.
 curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
 ```
 
-Supported: Ubuntu 24.04 and Debian 12 on x86_64. The installer uses the
+Supported: Ubuntu 24.04 on x86_64, and Debian 12 on x86_64 with `--docker`.
+The installer uses the
 prebuilt packages from the GitHub releases of
 [reeframe-backend](https://github.com/reetmlabs/reeframe-backend) and
 [reeframe-frontend](https://github.com/reetmlabs/reeframe-frontend) and checks
@@ -49,9 +50,16 @@ curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/ins
 | `--demo` | Walk through the installer without changing anything |
 | `--help` | List all options |
 
+The backend package needs glibc 2.38 or newer, which comes from the reeflow
+SDK it is built on. Debian 12 has glibc 2.36, so there is no Debian 12
+package: on Debian 12 the installer refuses the package install and points to
+`--docker`, which runs the Ubuntu 24.04 based image. The desktop app is still
+installed as a package next to it, unless you pass `--no-desktop`.
+
 Reeframe 0.3.0 ships only the `.deb` packages, and the Docker image is
 published from 0.4.0. Until then `--docker` stops right away and points to the
-package install. The installer turns it on once `BACKEND_VERSION` reaches
+package install, so on Debian 12 this installer has no way to set up 0.3.0:
+use Ubuntu 24.04 for this release. The installer turns it on once `BACKEND_VERSION` reaches
 `DOCKER_MIN_VERSION`, both at the top of `install.sh`.
 
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
@@ -74,11 +82,14 @@ These options exist for testing packages before they are released:
   below `DOCKER_MIN_VERSION`, so the Docker path can be tested before 0.4.0.
 
 `tests/e2e/run.sh` is the release check. It starts disposable Ubuntu 24.04
-and Debian 12 containers running systemd, installs in each, adds an RTSP test
-camera and checks that video arrives through the API and the restream, then
-tests a re-run, `--uninstall`, `--purge`, an upgrade from the published backend
-0.2.0 `.deb` and a `--no-desktop` install. With `--docker-image` it tests
-`--docker` too, using `REEFRAME_TEST_ALLOW_DOCKER=1`. It needs Docker on the host and at least 30 GB free.
+and Debian 12 containers running systemd. On Ubuntu it installs, adds an RTSP
+test camera and checks that video arrives through the API and the restream,
+then tests a re-run, `--uninstall`, `--purge`, an upgrade from the published
+backend 0.2.0 `.deb` and a `--no-desktop` install. On Debian 12 it checks that
+the package install is refused and points to `--docker`. With
+`--docker-image` it tests `--docker` in both containers, using
+`REEFRAME_TEST_ALLOW_DOCKER=1`. It needs Docker on the host and at least 30 GB
+free.
 
 ```sh
 tests/e2e/run.sh --packages ./packages --docker-image <image>
