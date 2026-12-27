@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # End-to-end release check for install.sh.
 #
-# Starts disposable systemd containers (Ubuntu 24.04 and Debian 12), runs the
-# installer in each as a normal user with sudo, and checks: the service is
-# active, login works, a test camera's video arrives through the API and the
-# RTSP restream, the desktop app and its libraries resolve, a re-run keeps the
-# secrets, then --uninstall and --purge, an upgrade from the published
-# backend 0.2.0 .deb, and --no-desktop. With --docker-image it also tests
-# --docker in the Ubuntu container; it sets REEFRAME_TEST_ALLOW_DOCKER=1,
-# so --docker is tested even while the pinned version is below
-# DOCKER_MIN_VERSION.
+# Starts disposable systemd containers (Ubuntu 24.04 and Debian 12) and runs
+# the installer in each as a normal user with sudo.
+#
+# On Ubuntu it checks: the service is active, login works, a test camera's
+# video arrives through the API and the RTSP restream, the desktop app and its
+# libraries resolve, a re-run keeps the secrets, then --uninstall and --purge,
+# an upgrade from the published backend 0.2.0 .deb, and --no-desktop.
+#
+# The backend package needs glibc 2.38, so on Debian 12 (glibc 2.36) it checks
+# that the package install is refused and points to --docker.
+#
+# With --docker-image it also tests --docker in both containers. It sets
+# REEFRAME_TEST_ALLOW_DOCKER=1, so --docker is tested even while the pinned
+# version is below DOCKER_MIN_VERSION.
 #
 # Usage:
 #   tests/e2e/run.sh [--packages DIR] [--docker-image IMAGE] [--keep]
@@ -26,7 +31,7 @@
 # Everything it creates is named rfr-e2e-*, and it removes only those.
 # It stops when less than E2E_MIN_FREE_GB (default 30) is free.
 # Most functions here run through check(), which shellcheck can't follow.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -127,7 +132,7 @@ run_installer() { # container args...
   [[ -n $packages ]] && env+=(-e REEFRAME_PACKAGES_DIR=/pkgs)
   [[ -n $docker_image ]] && env+=(-e REEFRAME_DOCKER_IMAGE="$docker_image" -e REEFRAME_TEST_ALLOW_DOCKER=1)
   docker exec -u tester -w /home/tester "${env[@]}" -e REEFRAME_CONFIRM_PURGE=yes \
-    "$c" bash install.sh --plain "$@" >"$logdir/$c-install$(printf '%s' "$@" | tr -c '[:lower:]' '-').log" 2>&1
+    "$c" bash install.sh --plain "$@" >"$(install_log "$c" "$@")" 2>&1
 }
 
 install_test_tools() { # container
@@ -213,6 +218,23 @@ unit_from_usr_lib() {
 
 env_hash() { in_c "$1" sha256sum /etc/reeframe/env | cut -d' ' -f1; }
 
+install_log() { # container args...
+  local c=$1
+  shift
+  echo "$logdir/$c-install$(printf '%s' "$@" | tr -c '[:lower:]' '-').log"
+}
+
+# Debian 12: the package install must stop with the glibc message, before
+# anything is installed.
+refuses_package_install() { # container args...
+  local c=$1
+  shift
+  ! run_installer "$c" "$@" &&
+    grep -q 'needs glibc 2.38' "$(install_log "$c" "$@")" &&
+    grep -q 'install.sh --docker' "$(install_log "$c" "$@")" &&
+    gone "$c"
+}
+
 gone() { in_c "$1" bash -c '[ ! -e /etc/reeframe ] && [ ! -e /var/lib/reeframe ] && ! dpkg -l | grep -q reeframe'; }
 
 logdir=$(mktemp -d "${TMPDIR:-/tmp}/rfr-e2e-logs.XXXXXX")
@@ -227,52 +249,60 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
   name=$([[ ${pair%%:*} == u ]] && echo "Ubuntu 24.04" || echo "Debian 12")
   start_container "$c" "${pair#*:}" || { record FAIL "$name: start container"; continue; }
 
-  check "$name: install" run_installer "$c"
-  check "$name: service active" in_c "$c" systemctl is-active --quiet reeframe.service
-  check "$name: /usr/bin/vms-daemon and /usr/lib/systemd unit" package_paths_ok "$c"
-  check "$name: env, defaults and health" service_ok "$c"
-  check "$name: desktop app and libraries" frontend_ok "$c"
-  check "$name: test tools" install_test_tools "$c"
-  check "$name: login, camera, restream frames, recording" \
-    in_c "$c" bash /root/check_video.sh "$user" "$password"
-
-  before=$(env_hash "$c")
-  check "$name: re-run" run_installer "$c"
-  check "$name: secrets unchanged after re-run" test "$before" = "$(env_hash "$c")"
-  check "$name: service active after re-run" in_c "$c" systemctl is-active --quiet reeframe.service
-
-  check "$name: uninstall" run_installer "$c" --uninstall
-  check "$name: data kept after uninstall" in_c "$c" test -f /etc/reeframe/env -a -d /var/lib/reeframe/recordings
-  check "$name: purge" run_installer "$c" --purge
-  check "$name: nothing left after purge" gone "$c"
-
-  # Upgrade from the published 0.2.0 package.
-  if install_old_backend "$c"; then
-    record PASS "$name: backend 0.2.0 installed with an admin and secrets"
-    before=$(env_hash "$c")
-    check "$name: upgrade 0.2.0 to $(sed -n 's/^BACKEND_VERSION="\(.*\)"$/\1/p' "$repo/install.sh")" \
-      run_installer "$c"
-    check "$name: upgrade kept the secrets" test "$before" = "$(env_hash "$c")"
-    check "$name: upgrade, old admin logs in" old_admin_login "$c"
-    check "$name: upgrade removed /usr/local/bin/vms-daemon and /etc/systemd unit" old_paths_gone "$c"
-    check "$name: upgrade, unit enabled from /usr/lib/systemd/system" unit_from_usr_lib "$c"
-    check "$name: upgrade, service active" in_c "$c" systemctl is-active --quiet reeframe.service
-    check "$name: upgrade, video" in_c "$c" bash /root/check_video.sh "$old_user" "$old_password"
+  if [[ ${pair%%:*} == d ]]; then
+    check "$name: package install refused, points to --docker" refuses_package_install "$c"
+    check "$name: --no-desktop package install refused" refuses_package_install "$c" --no-desktop
   else
-    record SKIP "$name: backend 0.2.0 does not install here ($(in_c "$c" tail -n 3 /tmp/old-install.log 2>/dev/null | tr '\n' ' '))"
+    check "$name: install" run_installer "$c"
+    check "$name: service active" in_c "$c" systemctl is-active --quiet reeframe.service
+    check "$name: /usr/bin/vms-daemon and /usr/lib/systemd unit" package_paths_ok "$c"
+    check "$name: env, defaults and health" service_ok "$c"
+    check "$name: desktop app and libraries" frontend_ok "$c"
+    check "$name: test tools" install_test_tools "$c"
+    check "$name: login, camera, restream frames, recording" \
+      in_c "$c" bash /root/check_video.sh "$user" "$password"
+
+    before=$(env_hash "$c")
+    check "$name: re-run" run_installer "$c"
+    check "$name: secrets unchanged after re-run" test "$before" = "$(env_hash "$c")"
+    check "$name: service active after re-run" in_c "$c" systemctl is-active --quiet reeframe.service
+
+    check "$name: uninstall" run_installer "$c" --uninstall
+    check "$name: data kept after uninstall" in_c "$c" test -f /etc/reeframe/env -a -d /var/lib/reeframe/recordings
+    check "$name: purge" run_installer "$c" --purge
+    check "$name: nothing left after purge" gone "$c"
+
+    # Upgrade from the published 0.2.0 package.
+    if install_old_backend "$c"; then
+      record PASS "$name: backend 0.2.0 installed with an admin and secrets"
+      before=$(env_hash "$c")
+      check "$name: upgrade 0.2.0 to $(sed -n 's/^BACKEND_VERSION="\(.*\)"$/\1/p' "$repo/install.sh")" \
+        run_installer "$c"
+      check "$name: upgrade kept the secrets" test "$before" = "$(env_hash "$c")"
+      check "$name: upgrade, old admin logs in" old_admin_login "$c"
+      check "$name: upgrade removed /usr/local/bin/vms-daemon and /etc/systemd unit" old_paths_gone "$c"
+      check "$name: upgrade, unit enabled from /usr/lib/systemd/system" unit_from_usr_lib "$c"
+      check "$name: upgrade, service active" in_c "$c" systemctl is-active --quiet reeframe.service
+      check "$name: upgrade, video" in_c "$c" bash /root/check_video.sh "$old_user" "$old_password"
+    else
+      record SKIP "$name: backend 0.2.0 does not install here ($(in_c "$c" tail -n 3 /tmp/old-install.log 2>/dev/null | tr '\n' ' '))"
+    fi
+    check "$name: purge after the upgrade test" run_installer "$c" --purge
+    check "$name: nothing left after the upgrade test" gone "$c"
+
+    check "$name: --no-desktop install" run_installer "$c" --no-desktop
+    check "$name: --no-desktop service active" in_c "$c" systemctl is-active --quiet reeframe.service
+    check "$name: --no-desktop has no desktop app and shows the LAN address" backend_only_ok "$c" --no-desktop
+    check "$name: --no-desktop video" in_c "$c" bash /root/check_video.sh "$user" "$password"
+    check "$name: --no-desktop uninstall" run_installer "$c" --uninstall
+    check "$name: --no-desktop purge" run_installer "$c" --purge
+    check "$name: --no-desktop nothing left" gone "$c"
   fi
-  check "$name: purge after the upgrade test" run_installer "$c" --purge
-  check "$name: nothing left after the upgrade test" gone "$c"
 
-  check "$name: --no-desktop install" run_installer "$c" --no-desktop
-  check "$name: --no-desktop service active" in_c "$c" systemctl is-active --quiet reeframe.service
-  check "$name: --no-desktop has no desktop app and shows the LAN address" backend_only_ok "$c" --no-desktop
-  check "$name: --no-desktop video" in_c "$c" bash /root/check_video.sh "$user" "$password"
-  check "$name: --no-desktop uninstall" run_installer "$c" --uninstall
-  check "$name: --no-desktop purge" run_installer "$c" --purge
-  check "$name: --no-desktop nothing left" gone "$c"
-
-  if [[ -n $docker_image && ${pair%%:*} == u ]]; then
+  if [[ -n $docker_image ]]; then
+    if [[ ${pair%%:*} == d ]]; then
+      check "$name: test tools" install_test_tools "$c"
+    fi
     in_c "$c" bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io >/tmp/docker.log 2>&1 &&
       systemctl stop docker docker.socket containerd &&
       mkdir -p /var/lib/docker/.containerd-root && rm -rf /var/lib/containerd &&
