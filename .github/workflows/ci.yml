@@ -61,12 +61,30 @@ jobs:
           grep -q "Installation failed" fail.log
 
       - name: Refuses to install without systemd
+        if: matrix.image == 'ubuntu:24.04'
         run: |
           if bash install.sh --plain > nosystemd.log 2>&1; then
             echo "Expected a refusal"
             exit 1
           fi
           grep -q "systemd is not running" nosystemd.log
+
+      - name: Debian 12 refuses the package install and points to --docker
+        if: matrix.image == 'debian:12'
+        run: |
+          for opts in "" "--no-desktop"; do
+            if bash install.sh --plain $opts > debian12.log 2>&1; then
+              echo "Expected a refusal with options: $opts"
+              exit 1
+            fi
+            cat debian12.log
+            grep -q "needs glibc 2.38" debian12.log
+            grep -q "install.sh --docker" debian12.log
+            if grep -q "Checking the system" debian12.log; then
+              echo "Refused too late, after the steps started"
+              exit 1
+            fi
+          done
 
       - name: --docker waits for the pinned version to reach DOCKER_MIN_VERSION
         run: |
@@ -76,6 +94,9 @@ jobs:
           fi
           cat gate.log
           grep -q "The Docker install is available from Reeframe" gate.log
+          if [ "${{ matrix.image }}" = debian:12 ]; then
+            grep -q "Debian 12 can only use the Docker install" gate.log
+          fi
 
       - name: --docker refuses without Docker
         run: |
@@ -84,6 +105,10 @@ jobs:
             exit 1
           fi
           grep -q "docs.docker.com" nodocker.log
+          if grep -q "glibc" nodocker.log; then
+            echo "--docker must not hit the Debian 12 package refusal"
+            exit 1
+          fi
 
   unsupported:
     name: refuses ${{ matrix.image }}
@@ -103,4 +128,4 @@ jobs:
             exit 1
           fi
           cat out.log
-          grep -q "supports Ubuntu 24.04 and Debian 12" out.log
+          grep -q "supports Ubuntu 24.04 and Debian 12 (Debian 12 only with --docker)" out.log
