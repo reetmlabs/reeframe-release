@@ -1408,8 +1408,9 @@ read_fingerprint() {
   echo "Fingerprint of the served certificate: $CERT_FINGERPRINT"
 }
 
-# The package's postinst prints the setup token, so apt's output in the log
-# may hold it. The log ends up world readable: take the token out.
+# The log ends up world readable, so make sure the setup token is not in it.
+# Backend 0.4.0 prints only the token's path, but a backend or a unit that
+# prints the token itself would put it in apt's or the daemon's output here.
 redact_log() {
   [[ -n $SETUP_TOKEN && -n $LOG_FILE && -w $LOG_FILE ]] || return 0
   local tmp
@@ -1463,7 +1464,7 @@ read_first_run() {
       echo "An admin was created meanwhile; no setup token is left"
       ADMIN_SKIP=1
       ;;
-    *) step_warn "No setup token in $SETUP_TOKEN_FILE after ${SETUP_TOKEN_WAIT}s. The backend log shows it" ;;
+    *) step_warn "No setup token in $SETUP_TOKEN_FILE after ${SETUP_TOKEN_WAIT}s. Read it later with: sudo cat $SETUP_TOKEN_FILE" ;;
   esac
   return 0
 }

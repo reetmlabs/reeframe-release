@@ -43,13 +43,17 @@ installer prints:
 The installer does not ask for an admin account. You create it in the app:
 its first-run page asks for the setup token, which works once. Until then the
 backend keeps the token in `/var/lib/reeframe/setup-token` (its `data_dir`,
-for the package and for the Docker volume; mode 0600, service user only) and
-prints it to its console when it starts (`journalctl -u reeframe`, or
-`docker logs reeframe`). To read it again:
+for the package and for the Docker volume; mode 0600, service user only).
+The backend does not print the token itself, only where it is. To read it
+again:
 
 ```sh
 sudo cat /var/lib/reeframe/setup-token
 ```
+
+With `--docker`, the same file is in the volume on the host, so the command
+above works too; from inside the container it is
+`docker exec reeframe cat /var/lib/reeframe/setup-token`.
 
 The fingerprint is shown again by `sudo -u reeframe sh -c 'cd /var/lib/reeframe && vms-daemon fingerprint'`
 for the package, or `docker exec reeframe vms-daemon fingerprint` for `--docker`.
