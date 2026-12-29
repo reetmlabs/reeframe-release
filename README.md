@@ -38,15 +38,25 @@ installer prints:
 - the certificate fingerprint (SHA-256 of the certificate). The Reeframe app
   shows the fingerprint when it first connects to a site; accept only if the
   two match. The app remembers it and refuses the site if it changes later.
-- the one-time setup token, while the backend has no admin yet. You create
-  the admin account in the app, and its first-run page asks for this token.
-  The token works once. The backend also keeps it in
-  `/var/lib/reeframe/setup-token` (readable by the service user only) and
-  writes it to its log.
+- the one-time setup token, while the backend has no admin yet.
 
-The token is shown on screen only, never in the install log. Backends from
-before built-in HTTPS answer on plain `http://`; the installer detects that
-and leaves out the fingerprint and token.
+The installer does not ask for an admin account. You create it in the app:
+its first-run page asks for the setup token, which works once. Until then the
+backend keeps the token in `/var/lib/reeframe/setup-token` (its `data_dir`,
+for the package and for the Docker volume; mode 0600, service user only) and
+prints it to its console when it starts (`journalctl -u reeframe`, or
+`docker logs reeframe`). To read it again:
+
+```sh
+sudo cat /var/lib/reeframe/setup-token
+```
+
+The fingerprint is shown again by `sudo -u reeframe sh -c 'cd /var/lib/reeframe && vms-daemon fingerprint'`
+for the package, or `docker exec reeframe vms-daemon fingerprint` for `--docker`.
+
+The token is shown on screen only; the installer removes it from the install
+log. Backends from before built-in HTTPS answer on plain `http://`; the
+installer detects that and leaves out the fingerprint and token.
 
 Run the installer again to upgrade to the versions pinned in `install.sh`.
 Secrets, the database and recordings are kept. The log is
@@ -83,9 +93,20 @@ use Ubuntu 24.04 for this release. The installer turns it on once `BACKEND_VERSI
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
 
-For unattended installs, set `REEFRAME_ADMIN_USER` and
-`REEFRAME_ADMIN_PASSWORD` (at least 8 characters). The installer then creates
-the admin itself with the setup token, which uses the token up.
+For unattended installs, set `REEFRAME_ADMIN_USER` (default `admin`) and
+`REEFRAME_ADMIN_PASSWORD` (8 characters to 72 bytes). The installer then
+creates the admin itself: once the backend answers on
+`https://localhost:8080/health`, it reads the setup token from
+`/var/lib/reeframe/setup-token` and sends `POST /auth/setup` with the user,
+password and token. When openssl is installed, that request is pinned to the
+public key of the certificate whose fingerprint the summary shows. If users
+already exist, the installer says so and goes on. The password is never
+printed or logged, and the token is used up, so the summary shows no token.
+
+```sh
+REEFRAME_ADMIN_USER=admin REEFRAME_ADMIN_PASSWORD='...' bash install.sh --no-desktop
+```
+
 `REEFRAME_CONFIRM_PURGE=yes` confirms `--purge` without asking.
 
 ## Testing
