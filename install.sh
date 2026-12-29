@@ -45,8 +45,10 @@ ETC_DIR="/etc/reeframe"
 ENV_FILE="$ETC_DIR/env"
 FRONTEND_DEFAULTS="$ETC_DIR/frontend-defaults.json"
 DATA_DIR="/var/lib/reeframe"
-# On a fresh install the backend writes a one-time setup token here (0600,
-# service user). POST /auth/setup needs it; the backend deletes it after use.
+# The backend's data_dir (VMS_DATA_DIR) is /var/lib/reeframe for the package
+# (its working directory) and for the Docker image (the mounted volume). With
+# no users yet it keeps a one-time setup token there (0600, service user);
+# POST /auth/setup needs it, and the backend deletes it after use.
 SETUP_TOKEN_FILE="$DATA_DIR/setup-token"
 SETUP_TOKEN_WAIT=30
 # Prints the certificate fingerprint (SHA-256 of the leaf certificate DER,
@@ -710,8 +712,10 @@ ask_admin() {
 
   if [[ -n ${REEFRAME_ADMIN_PASSWORD:-} ]]; then
     ADMIN_USER=${REEFRAME_ADMIN_USER:-admin}
-    if ((${#REEFRAME_ADMIN_PASSWORD} < 8)); then
-      ui_error "REEFRAME_ADMIN_PASSWORD must be at least 8 characters."
+    local bytes
+    bytes=$(LC_ALL=C; printf '%s' "${#REEFRAME_ADMIN_PASSWORD}")
+    if ((${#REEFRAME_ADMIN_PASSWORD} < 8 || bytes > 72)); then
+      ui_error "REEFRAME_ADMIN_PASSWORD must be at least 8 characters and at most 72 bytes."
       exit 1
     fi
     ADMIN_PASSWORD=$REEFRAME_ADMIN_PASSWORD
@@ -1293,6 +1297,32 @@ admin_probe() {
   esac
 }
 
+# curl arguments that pin the backend's public key, in REPLY_ARGS, so the
+# password only goes to the certificate whose fingerprint the summary shows.
+# Needs openssl; without it the local connection stays plain -k.
+REPLY_ARGS=()
+pin_args() {
+  REPLY_ARGS=()
+  if [[ -z $CERT_FINGERPRINT ]] || ! command -v openssl >/dev/null 2>&1; then
+    echo "Not pinning the certificate (no fingerprint or no openssl); localhost with -k"
+    return 0
+  fi
+  local pem fp key
+  pem=$(openssl s_client -connect "127.0.0.1:$BACKEND_PORT" -servername localhost </dev/null 2>/dev/null |
+    openssl x509 2>/dev/null)
+  fp=$(openssl x509 -noout -fingerprint -sha256 <<<"$pem" 2>/dev/null)
+  fp=${fp#*=}
+  if [[ ${fp^^} != "$CERT_FINGERPRINT" ]]; then
+    STEP_ERROR="The backend on port $BACKEND_PORT serves a certificate with another fingerprint than $DAEMON_BIN ${FINGERPRINT_ARGS[*]} prints"
+    return 1
+  fi
+  key=$(openssl x509 -noout -pubkey <<<"$pem" | openssl pkey -pubin -outform der 2>/dev/null |
+    openssl dgst -sha256 -binary | base64)
+  [[ -n $key ]] || return 0
+  REPLY_ARGS=(--pinnedpubkey "sha256//$key")
+  echo "Pinned the certificate's public key for the setup request"
+}
+
 # Only for REEFRAME_ADMIN_USER / REEFRAME_ADMIN_PASSWORD: create the admin
 # with the setup token, which uses it up.
 create_admin() {
@@ -1302,6 +1332,11 @@ create_admin() {
     return 0
   fi
   local user pass token code out="$WORKDIR/setup.json" msg
+  local -a pin=()
+  if [[ $API_URL == https://* ]]; then
+    pin_args || return
+    pin=("${REPLY_ARGS[@]}")
+  fi
   json_escape "$ADMIN_USER"
   user=$REPLY
   json_escape "$ADMIN_PASSWORD"
@@ -1309,7 +1344,7 @@ create_admin() {
   json_escape "$SETUP_TOKEN"
   token=$REPLY
   code=$(printf '{"username":"%s","password":"%s","setup_token":"%s"}' "$user" "$pass" "$token" |
-    api_curl -sS -m 30 -o "$out" -w '%{http_code}' -X POST \
+    api_curl "${pin[@]}" -sS -m 30 -o "$out" -w '%{http_code}' -X POST \
       -H 'content-type: application/json' --data-binary @- "$API_URL/auth/setup")
   case $code in
     200 | 201)
@@ -1318,8 +1353,19 @@ create_admin() {
       SETUP_TOKEN=""
       ;;
     409)
-      echo "An admin already exists; not creating one"
+      echo "Users already exist, so no admin was created"
       ADMIN_RESULT="existing"
+      ;;
+    401 | 403)
+      msg=$(head -c 300 "$out" 2>/dev/null)
+      echo "POST /auth/setup answered HTTP $code: $msg"
+      if [[ -z $SETUP_TOKEN ]]; then
+        STEP_ERROR="Creating the admin needs the setup token, which was not in $SETUP_TOKEN_FILE (HTTP $code)"
+      else
+        STEP_ERROR="The backend refused the setup token from $SETUP_TOKEN_FILE (HTTP $code)"
+      fi
+      rm -f -- "$out"
+      return 1
       ;;
     *)
       msg=$(head -c 300 "$out" 2>/dev/null)
@@ -1341,9 +1387,11 @@ read_fingerprint() {
   if ((USE_DOCKER)); then
     out=$(as_root timeout 20 docker exec "$DOCKER_CONTAINER" "$DAEMON_BIN" "${FINGERPRINT_ARGS[@]}" 2>&1)
   elif command -v runuser >/dev/null 2>&1; then
-    # Same settings as reeframe.service: the env file, as the service user.
-    out=$(as_root bash -c 'set -a; [ -r "$1" ] && . "$1"; set +a; shift; exec timeout 20 runuser -u reeframe -- "$@"' \
-      sh "$ENV_FILE" "$DAEMON_BIN" "${FINGERPRINT_ARGS[@]}" 2>&1)
+    # Same settings as reeframe.service: the env file, the data dir as the
+    # working directory (data_dir defaults to it), as the service user.
+    out=$(as_root bash -c 'cd "$2" || exit 1; set -a; [ -r "$1" ] && . "$1"; set +a; shift 2
+      exec timeout 20 runuser -u reeframe -- "$@"' \
+      sh "$ENV_FILE" "$DATA_DIR" "$DAEMON_BIN" "${FINGERPRINT_ARGS[@]}" 2>&1)
   fi
   [[ $out =~ $re ]] && CERT_FINGERPRINT=${BASH_REMATCH[0]}
   if [[ -n $CERT_FINGERPRINT ]]; then
@@ -1360,6 +1408,19 @@ read_fingerprint() {
   echo "Fingerprint of the served certificate: $CERT_FINGERPRINT"
 }
 
+# The package's postinst prints the setup token, so apt's output in the log
+# may hold it. The log ends up world readable: take the token out.
+redact_log() {
+  [[ -n $SETUP_TOKEN && -n $LOG_FILE && -w $LOG_FILE ]] || return 0
+  local tmp
+  tmp=$(mktemp "$WORKDIR/log.XXXXXX") || return 0
+  awk -v t="$SETUP_TOKEN" '{
+    while ((i = index($0, t)) > 0) $0 = substr($0, 1, i - 1) "(setup token, not logged)" substr($0, i + length(t))
+    print
+  }' "$LOG_FILE" >"$tmp" && cat "$tmp" >"$LOG_FILE"
+  rm -f -- "$tmp"
+}
+
 # Wait for the setup token the backend writes on its first start, into
 # SETUP_TOKEN. The token is never written to the log.
 read_setup_token() {
@@ -1370,6 +1431,7 @@ read_setup_token() {
     token=${token//[[:space:]]/}
     if [[ $token =~ ^[A-Za-z0-9._~+/=-]{8,512}$ ]]; then
       SETUP_TOKEN=$token
+      redact_log
       echo "Read the setup token from $SETUP_TOKEN_FILE (${#token} characters, not logged)"
       return 0
     fi
