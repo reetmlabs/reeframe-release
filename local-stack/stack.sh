@@ -34,6 +34,10 @@ COORD_PORT=8443         # Coordinator API, plain HTTP
 COORD_TLS_PORT=8444     # TLS proxy in front of it, for the backends
 COORD_QUIC_PORT=8445    # kept unused, so backends use the WebSocket channel
 COORD_API="http://127.0.0.1:$COORD_PORT"
+# The backend serves HTTPS on its API port with a self-signed certificate in
+# <data_dir>/tls/ and, with no users yet, keeps a one-time setup token in
+# <data_dir>/setup-token. data_dir is the backend's own folder here. Older
+# backends serve plain HTTP and need no token; start_backend finds out which.
 COORD_TLS_URL="https://localhost:$COORD_TLS_PORT"
 
 RUN="$DATA/run"
@@ -270,7 +274,56 @@ build_app() {
 
 backend_dir() { echo "$DATA/backend-$1"; }
 backend_port() { echo $((BACKEND_API_PORT + $1 - 1)); }
-backend_url() { echo "http://127.0.0.1:$(backend_port "$1")"; }
+backend_scheme() { cat "$RUN/backend-$1.scheme" 2>/dev/null || echo https; }
+backend_url() { echo "$(backend_scheme "$1")://127.0.0.1:$(backend_port "$1")"; }
+backend_fingerprint() { cat "$RUN/backend-$1.fingerprint" 2>/dev/null; }
+
+# bcurl N ARGS...: curl to backend N. Over HTTPS the self-signed certificate
+# is not checked against a CA (-k), but its public key must match the one
+# recorded when the backend started.
+bcurl() {
+  local n=$1 pin
+  shift
+  pin=$(cat "$RUN/backend-$n.pin" 2>/dev/null) || pin=""
+  if [[ -n $pin && $(backend_scheme "$n") == https ]]; then
+    curl -k --pinnedpubkey "sha256//$pin" "$@"
+  else
+    curl "$@"
+  fi
+}
+
+# Waits until backend N answers on https or http, and records which, the
+# certificate fingerprint and the public key pin.
+wait_backend() {
+  local n=$1 seconds=$2 port scheme pem
+  port=$(backend_port "$n")
+  rm -f "$RUN/backend-$n.scheme" "$RUN/backend-$n.pin" "$RUN/backend-$n.fingerprint"
+  for _ in $(seq $((seconds * 5))); do
+    for scheme in https http; do
+      if curl -fsS -k -o /dev/null -m 2 "$scheme://127.0.0.1:$port/health" 2>/dev/null; then
+        echo "$scheme" >"$RUN/backend-$n.scheme"
+        [[ $scheme == http ]] && return 0
+        pem=$(openssl s_client -connect "127.0.0.1:$port" -servername localhost </dev/null 2>/dev/null |
+          openssl x509 2>/dev/null) || return 1
+        openssl x509 -noout -fingerprint -sha256 <<<"$pem" | sed 's/^[^=]*=//' >"$RUN/backend-$n.fingerprint"
+        openssl x509 -noout -pubkey <<<"$pem" | openssl pkey -pubin -outform der 2>/dev/null |
+          openssl dgst -sha256 -binary | base64 >"$RUN/backend-$n.pin"
+        return 0
+      fi
+    done
+    sleep 0.2
+  done
+  return 1
+}
+
+# The one-time setup token of backend N, from <data_dir>/setup-token. Empty
+# when there is none (an older backend, or an admin exists).
+backend_setup_token() {
+  local f
+  f="$(backend_dir "$1")/setup-token"
+  [[ -r $f ]] && tr -d '[:space:]' <"$f"
+  return 0
+}
 
 # write_backend_config N MODE: MODE is local (standalone) or coordinator.
 write_backend_config() {
@@ -280,7 +333,7 @@ write_backend_config() {
   ensure_backend_env "$dir"
   {
     printf '# Written by local-stack/stack.sh on every start. Keys are in ./env.\n'
-    printf 'log_level = "info"\n\n'
+    printf 'log_level = "info"\ndata_dir = "%s"\n\n' "$dir"
     printf '[database]\nurl = "sqlite://%s/reeframe.db?mode=rwc"\n\n' "$dir"
     printf '[media]\nrecording_dir = "%s/recordings"\nopenh264_path = "%s/openh264/libopenh264.so"\n\n' "$dir" "$DATA"
     printf '[api]\nbind = "127.0.0.1:%s"\n\n' "$(backend_port "$n")"
@@ -325,37 +378,45 @@ start_backend() {
   local env_args
   mapfile -t env_args < <(backend_env_args "$dir")
   start_process "$name" "$dir" "${env_args[@]}" "$(backend_bin)"
-  wait_http "$(backend_url "$n")/health" 60 || die "$name did not answer on $(backend_url "$n")/health, see $LOGS/$name.log"
+  wait_backend "$n" 60 || die "$name did not answer on port $(backend_port "$n") (https or http), see $LOGS/$name.log"
   say "$name runs on $(backend_url "$n") (pid $(pid_of "$name"))"
+  [[ -n $(backend_fingerprint "$n") ]] && say "$name certificate fingerprint: $(backend_fingerprint "$n")"
+  return 0
 }
 
-# Creates the backend's first admin through /auth/setup, once.
+# Creates the backend's first admin through /auth/setup with its one-time
+# setup token, once.
 ensure_backend_admin() {
-  local n=$1 url name="backend-$1" pw code out
+  local n=$1 url name="backend-$1" pw code out token
   url=$(backend_url "$n")
   pw=$(get_password "$name" admin)
-  if [[ -n $pw ]] && backend_login_ok "$url" admin "$pw"; then
+  if [[ -n $pw ]] && backend_login_ok "$n" admin "$pw"; then
     return 0
   fi
   pw=$(random_password)
+  token=$(backend_setup_token "$n")
   out=$(mktemp)
-  code=$(jq -n --arg p "$pw" '{username: "admin", password: $p}' |
-    curl -sS -o "$out" -w '%{http_code}' -X POST "$url/auth/setup" \
+  code=$(jq -n --arg p "$pw" --arg t "$token" \
+    '{username: "admin", password: $p} + (if $t == "" then {} else {setup_token: $t} end)' |
+    bcurl "$n" -sS -o "$out" -w '%{http_code}' -X POST "$url/auth/setup" \
       -H 'content-type: application/json' --data-binary @-)
   case $code in
     200 | 201)
       save_password "$name" "$url" admin "$pw"
-      say "$name: created admin user 'admin'"
+      say "$name: created admin user 'admin'${token:+ with the setup token}"
       ;;
     409) warn "$name already has users, but its admin password is not in $PASSWORDS; run stack.sh reset to start over" ;;
-    *) die "$name: POST /auth/setup answered $code: $(head -c 300 "$out")" ;;
+    *)
+      [[ -z $token ]] && warn "$name: no setup token in $(backend_dir "$n")/setup-token"
+      die "$name: POST /auth/setup answered $code: $(head -c 300 "$out")"
+      ;;
   esac
   rm -f "$out"
 }
 
 backend_token() {
   jq -n --arg u "$2" --arg p "$3" '{username: $u, password: $p}' |
-    curl -fsS -X POST "$1/auth/login" -H 'content-type: application/json' --data-binary @- 2>/dev/null |
+    bcurl "$1" -fsS -X POST "$(backend_url "$1")/auth/login" -H 'content-type: application/json' --data-binary @- 2>/dev/null |
     jq -r '.access_token // empty'
 }
 
@@ -367,7 +428,7 @@ sync_backend_settings() {
   local n=$1 url token current want patch mode
   url=$(backend_url "$n")
   mode=$(<"$RUN/backend-$n.mode")
-  token=$(backend_token "$url" admin "$(get_password "backend-$n" admin)")
+  token=$(backend_token "$n" admin "$(get_password "backend-$n" admin)")
   [[ -n $token ]] || {
     warn "backend-$n: cannot sign in as admin, so its stored settings are not checked"
     return 0
@@ -376,13 +437,13 @@ sync_backend_settings() {
     --arg api "127.0.0.1:$(backend_port "$n")" --arg rtsp "127.0.0.1:$((BACKEND_RTSP_PORT + n - 1))" \
     --arg rec "$(backend_dir "$n")/recordings" \
     '{"auth.mode": $mode, "api.bind": $api, "rtsp.bind": $rtsp, "media.recording_dir": $rec}')
-  current=$(curl -fsS "$url/system/settings" -H "authorization: Bearer $token" |
+  current=$(bcurl "$n" -fsS "$url/system/settings" -H "authorization: Bearer $token" |
     jq -c 'map({(.key): .value}) | add') || die "backend-$n: GET /system/settings failed"
   patch=$(jq -cn --argjson want "$want" --argjson cur "$current" \
     '$want | with_entries(select(.value != $cur[.key]))')
   [[ $patch == "{}" ]] && return 0
   say "backend-$n: updating stored settings $(jq -r 'keys | join(", ")' <<<"$patch") and restarting"
-  curl -fsS -o /dev/null -X PATCH "$url/system/settings" -H "authorization: Bearer $token" \
+  bcurl "$n" -fsS -o /dev/null -X PATCH "$url/system/settings" -H "authorization: Bearer $token" \
     -H 'content-type: application/json' -d "$patch" || die "backend-$n: PATCH /system/settings failed"
   stop_process "backend-$n" >/dev/null
   start_backend "$n"
@@ -390,7 +451,7 @@ sync_backend_settings() {
 
 backend_login_ok() {
   jq -n --arg u "$2" --arg p "$3" '{username: $u, password: $p}' |
-    curl -fsS -o /dev/null -X POST "$1/auth/login" -H 'content-type: application/json' --data-binary @- 2>/dev/null
+    bcurl "$1" -fsS -o /dev/null -X POST "$(backend_url "$1")/auth/login" -H 'content-type: application/json' --data-binary @- 2>/dev/null
 }
 
 # -- Coordinator --------------------------------------------------------------
@@ -629,6 +690,7 @@ print_signin() {
   say "In the desktop app:"
   if [[ $setup == a ]]; then
     say "  Add a site:      $(backend_url 1)"
+    [[ -n $(backend_fingerprint 1) ]] && say "  Fingerprint:     $(backend_fingerprint 1)"
     say "  User:            admin"
     say "  Password:        in $PASSWORDS (line 'backend-1')"
   else
@@ -640,6 +702,12 @@ print_signin() {
         say "  Site $n was refused by the Coordinator; add it directly: $(backend_url "$n") (user admin, password: line backend-$n)"
       fi
     done
+    for n in $(seq "$count"); do
+      [[ -n $(backend_fingerprint "$n") ]] && say "  Site $n fingerprint: $(backend_fingerprint "$n")"
+    done
+  fi
+  if [[ -n $(backend_fingerprint 1) ]]; then
+    say "Compare the fingerprints with the ones the app shows when it first connects."
   fi
   say "Status: $HERE/stack.sh status    Stop: $HERE/stack.sh down"
 }
@@ -713,8 +781,9 @@ cmd_status() {
   for n in $(seq "$count"); do
     local health mode
     mode=$(cat "$RUN/backend-$n.mode" 2>/dev/null || echo "?")
-    health=$(curl -fsS -m 3 "$(backend_url "$n")/health" 2>/dev/null | jq -r '.status // "ok"' 2>/dev/null || echo "no answer")
+    health=$(bcurl "$n" -fsS -m 3 "$(backend_url "$n")/health" 2>/dev/null | jq -r '.status // "ok"' 2>/dev/null || echo "no answer")
     say "backend-$n: health $health, auth $([[ $mode == coordinator ]] && echo "through the Coordinator" || echo "local only")"
+    [[ -n $(backend_fingerprint "$n") ]] && say "  certificate fingerprint: $(backend_fingerprint "$n")"
     [[ -f $RUN/backend-$n.refused ]] &&
       say "  refused by the Coordinator: $(jq -r .message "$RUN/backend-$n.refused" 2>/dev/null)"
   done
@@ -758,10 +827,10 @@ cmd_add_user() {
   if [[ $setup == a ]]; then
     local url token
     url=$(backend_url 1)
-    token=$(jq -n --arg p "$(get_password backend-1 admin)" '{username: "admin", password: $p}' |
-      curl -fsS -X POST "$url/auth/login" -H 'content-type: application/json' --data-binary @- | jq -r .access_token)
+    token=$(backend_token 1 admin "$(get_password backend-1 admin)")
+    [[ -n $token ]] || die "cannot sign in to backend-1 as admin; is the stack up?"
     jq -n --arg u "$user" --arg p "$pw" --arg r "$role" '{username: $u, password: $p, role: $r}' |
-      curl -fsS -o /dev/null -X POST "$url/users" -H "authorization: Bearer $token" \
+      bcurl 1 -fsS -o /dev/null -X POST "$url/users" -H "authorization: Bearer $token" \
         -H 'content-type: application/json' --data-binary @- || die "creating $user on backend-1 failed"
     save_password backend-1 "$url" "$user" "$pw"
     say "created $user ($role) on backend-1; password in $PASSWORDS"

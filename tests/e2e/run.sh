@@ -14,7 +14,7 @@
 #
 # With --docker-image it also tests --docker in both containers. It sets
 # REEFRAME_TEST_ALLOW_DOCKER=1, so --docker is tested even while the pinned
-# version is below DOCKER_MIN_VERSION.
+# image is not published (DOCKER_PUBLISHED=0).
 #
 # Usage:
 #   tests/e2e/run.sh [--packages DIR] [--docker-image IMAGE] [--keep]
@@ -140,7 +140,7 @@ install_test_tools() { # container
   in_c "$1" bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
     python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-    gstreamer1.0-libav gstreamer1.0-tools jq >/tmp/test-tools.log 2>&1' &&
+    gstreamer1.0-libav gstreamer1.0-tools jq openssl >/tmp/test-tools.log 2>&1' &&
     in_c -d "$1" bash -c 'python3 /root/rtsp_test_server.py >/root/rtsp.log 2>&1' &&
     sleep 3
 }
@@ -149,8 +149,23 @@ service_ok() {
   in_c "$1" bash -c '[ "$(stat -c %a:%U /etc/reeframe/env)" = 600:root ] &&
     grep -q "^VMS_ENCRYPTION_KEY=." /etc/reeframe/env &&
     grep -q "^VMS_AUTH__JWT_SECRET=." /etc/reeframe/env &&
-    [ "$(cat /etc/reeframe/frontend-defaults.json)" = "{\"sites\":[{\"name\":\"This computer\",\"url\":\"http://localhost:8080\"}]}" ] &&
-    curl -fsS localhost:8080/health/ready >/dev/null'
+    for s in https http; do curl -fsSk -o /dev/null "$s://localhost:8080/health/ready" && break; done &&
+    [ "$(cat /etc/reeframe/frontend-defaults.json)" = "{\"sites\":[{\"name\":\"This computer\",\"url\":\"$s://localhost:8080\"}]}" ]'
+}
+
+# With an HTTPS backend, the fingerprint in the summary must be the one of the
+# certificate the backend serves. A plain HTTP backend has none to compare.
+fingerprint_ok() { # container args...
+  local log printed served
+  log=$(install_log "$@")
+  in_c "$1" curl -fsSk -o /dev/null https://localhost:8080/health || {
+    ! grep -q Fingerprint "$log"
+    return
+  }
+  printed=$(awk '$2 == "Fingerprint" { a = $3; getline; print a ":" $2 }' "$log")
+  served=$(in_c "$1" bash -c 'openssl s_client -connect 127.0.0.1:8080 </dev/null 2>/dev/null |
+    openssl x509 -noout -fingerprint -sha256 | sed "s/^[^=]*=//"')
+  [[ -n $printed && $printed == "$served" ]]
 }
 
 frontend_ok() {
@@ -198,7 +213,8 @@ install_old_backend() { # container
 
 old_admin_login() {
   in_c -e OLD_USER="$old_user" -e OLD_PASSWORD="$old_password" "$1" bash -c '
-    [ "$(curl -s -o /dev/null -w "%{http_code}" -X POST localhost:8080/auth/login \
+    for s in https http; do curl -fsSk -o /dev/null "$s://localhost:8080/health" && break; done
+    [ "$(curl -sk -o /dev/null -w "%{http_code}" -X POST "$s://localhost:8080/auth/login" \
       -H "content-type: application/json" \
       -d "{\"username\":\"$OLD_USER\",\"password\":\"$OLD_PASSWORD\"}")" = 200 ]'
 }
@@ -259,6 +275,7 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
     check "$name: env, defaults and health" service_ok "$c"
     check "$name: desktop app and libraries" frontend_ok "$c"
     check "$name: test tools" install_test_tools "$c"
+    check "$name: summary fingerprint matches the served certificate" fingerprint_ok "$c"
     check "$name: login, camera, restream frames, recording" \
       in_c "$c" bash /root/check_video.sh "$user" "$password"
 
@@ -314,6 +331,7 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
     check "$name: --docker install" run_installer "$c" --docker
     check "$name: --docker container on host network" \
       in_c "$c" bash -c '[ "$(docker inspect -f "{{.HostConfig.NetworkMode}}" reeframe)" = host ]'
+    check "$name: --docker fingerprint matches the served certificate" fingerprint_ok "$c" --docker
     check "$name: --docker video" in_c "$c" bash /root/check_video.sh "$user" "$password"
     before=$(env_hash "$c")
     check "$name: --docker re-run" run_installer "$c" --docker

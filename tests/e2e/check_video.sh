@@ -9,13 +9,24 @@ set -euo pipefail
 
 user=$1
 password=$2
-api="http://localhost:8080"
 camera_url="rtsp://127.0.0.1:8556/test"
 
 fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
+
+# HTTPS with the backend's self-signed certificate (-k on this local
+# connection), or plain HTTP on backends from before built-in HTTPS.
+api=""
+for s in https http; do
+  if curl -fsSk -o /dev/null "$s://localhost:8080/health"; then
+    api="$s://localhost:8080"
+    break
+  fi
+done
+[[ -n $api ]] || fail "backend does not answer on localhost:8080"
+curl() { command curl -k "$@"; }
 
 token=$(jq -n --arg u "$user" --arg p "$password" '{username: $u, password: $p}' |
   curl -fsS -X POST "$api/auth/login" -H 'content-type: application/json' --data-binary @- |
@@ -32,7 +43,7 @@ echo "ok: camera $cam created"
 
 curl -fsS -X POST "$api/cameras/$cam/recording/start" "${auth[@]}" >/dev/null || fail "start recording"
 restream=$(curl -fsS -X POST "$api/cameras/$cam/restream/start" "${auth[@]}" | jq -r .restream_url)
-[[ $restream == rtsp://* ]] || fail "restream url: $restream"
+[[ $restream == rtsp://* || $restream == rtsps://* ]] || fail "restream url: $restream"
 echo "ok: restream at $restream"
 
 state=""
@@ -50,7 +61,10 @@ export GST_PLUGIN_PATH=/usr/lib/reeframe/gstreamer-1.0
 url=${restream/:\/\/*:8554/://127.0.0.1:8554}
 # fakesink stops the pipeline (EOS) after 45 decoded frames; without
 # video it never gets there and the timeout ends it.
-out=$(timeout 30 gst-launch-1.0 rtspsrc location="$url" protocols=tcp \
+# rtsps uses the same self-signed certificate, so skip its validation here.
+tls=()
+[[ $url == rtsps://* ]] && tls=(tls-validation-flags=0)
+out=$(timeout 30 gst-launch-1.0 rtspsrc location="$url" protocols=tcp "${tls[@]}" \
   ! rtph264depay ! h264parse ! avdec_h264 ! fakesink num-buffers=45 2>&1) ||
   fail "no frames decoded from $url: $(tail -n 3 <<<"$out")"
 grep -q 'Got EOS' <<<"$out" || fail "restream ended early: $(tail -n 3 <<<"$out")"

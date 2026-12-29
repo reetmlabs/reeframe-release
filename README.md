@@ -20,7 +20,7 @@ It runs as a normal user and asks for sudo once (or runs directly as root). By d
 1. writes `/etc/reeframe/env` with `VMS_ENCRYPTION_KEY` and
    `VMS_AUTH__JWT_SECRET` (root only, generated once and never replaced),
 2. installs the backend package and starts `reeframe.service`,
-3. creates the admin account you enter (skipped if one exists),
+3. reads the backend's certificate fingerprint and its one-time setup token,
 4. writes `/etc/reeframe/frontend-defaults.json`, so the desktop app lists
    this computer as a site,
 5. installs the desktop app (`reeframe`, or "Reeframe" in the menu).
@@ -29,6 +29,38 @@ With `--no-desktop` it stops after step 3.
 
 The backend listens on all interfaces, port 8080 for the API and 8554 for
 RTSP, so other computers on your network can reach it.
+
+The backend serves HTTPS on port 8080 itself. Unless you configure a
+certificate, it creates a self-signed one on its first start. At the end the
+installer prints:
+
+- the site address, `https://localhost:8080` and the LAN address,
+- the certificate fingerprint (SHA-256 of the certificate). The Reeframe app
+  shows the fingerprint when it first connects to a site; accept only if the
+  two match. The app remembers it and refuses the site if it changes later.
+- the one-time setup token, while the backend has no admin yet.
+
+The installer does not ask for an admin account. You create it in the app:
+its first-run page asks for the setup token, which works once. Until then the
+backend keeps the token in `/var/lib/reeframe/setup-token` (its `data_dir`,
+for the package and for the Docker volume; mode 0600, service user only).
+The backend does not print the token itself, only where it is. To read it
+again:
+
+```sh
+sudo cat /var/lib/reeframe/setup-token
+```
+
+With `--docker`, the same file is in the volume on the host, so the command
+above works too; from inside the container it is
+`docker exec reeframe cat /var/lib/reeframe/setup-token`.
+
+The fingerprint is shown again by `sudo -u reeframe sh -c 'cd /var/lib/reeframe && vms-daemon fingerprint'`
+for the package, or `docker exec reeframe vms-daemon fingerprint` for `--docker`.
+
+The token is shown on screen only; the installer removes it from the install
+log. Backends from before built-in HTTPS answer on plain `http://`; the
+installer detects that and leaves out the fingerprint and token.
 
 Run the installer again to upgrade to the versions pinned in `install.sh`.
 Secrets, the database and recordings are kept. The log is
@@ -42,8 +74,8 @@ curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/ins
 
 | Option | What it does |
 | --- | --- |
-| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Available from Reeframe 0.4.0; see below. |
-| `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `http://<this machine's LAN address>:8080`; the summary prints that address. |
+| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Not available until the backend image is published; see below. |
+| `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `https://<this machine's LAN address>:8080`; the summary prints that address. |
 | `--uninstall` | Remove whatever is installed: the backend (package or container) and the desktop app. Data and secrets stay. |
 | `--purge` | Also delete `/var/lib/reeframe` and `/etc/reeframe`, after you type `delete` |
 | `--plain` | No colours, animation or cursor movement |
@@ -56,18 +88,30 @@ package: on Debian 12 the installer refuses the package install and points to
 `--docker`, which runs the Ubuntu 24.04 based image. The desktop app is still
 installed as a package next to it, unless you pass `--no-desktop`.
 
-Reeframe 0.3.0 ships only the `.deb` packages, and the Docker image is
-published from 0.4.0. Until then `--docker` stops right away and points to the
-package install, so on Debian 12 this installer has no way to set up 0.3.0:
-use Ubuntu 24.04 for this release. The installer turns it on once `BACKEND_VERSION` reaches
-`DOCKER_MIN_VERSION`, both at the top of `install.sh`.
+Backend 0.4.0 was released without a Docker image on GHCR. Until one is
+published, `--docker` stops right away and points to the package install, so
+on Debian 12 this installer has no way to set up this release: use Ubuntu
+24.04. The installer turns `--docker` on when `DOCKER_PUBLISHED` at the top of
+`install.sh` is set to 1.
 
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
 
-For unattended installs, set `REEFRAME_ADMIN_USER` and
-`REEFRAME_ADMIN_PASSWORD` (at least 8 characters). `REEFRAME_CONFIRM_PURGE=yes`
-confirms `--purge` without asking.
+For unattended installs, set `REEFRAME_ADMIN_USER` (default `admin`) and
+`REEFRAME_ADMIN_PASSWORD` (8 characters to 72 bytes). The installer then
+creates the admin itself: once the backend answers on
+`https://localhost:8080/health`, it reads the setup token from
+`/var/lib/reeframe/setup-token` and sends `POST /auth/setup` with the user,
+password and token. When openssl is installed, that request is pinned to the
+public key of the certificate whose fingerprint the summary shows. If users
+already exist, the installer says so and goes on. The password is never
+printed or logged, and the token is used up, so the summary shows no token.
+
+```sh
+REEFRAME_ADMIN_USER=admin REEFRAME_ADMIN_PASSWORD='...' bash install.sh --no-desktop
+```
+
+`REEFRAME_CONFIRM_PURGE=yes` confirms `--purge` without asking.
 
 ## Testing
 
@@ -78,8 +122,8 @@ These options exist for testing packages before they are released:
   the backend and frontend sums can sit side by side (for example
   `SHA256SUMS` and `SHA256SUMS.frontend`).
 - `REEFRAME_DOCKER_IMAGE=<image>` uses another image with `--docker`.
-- `REEFRAME_TEST_ALLOW_DOCKER=1` allows `--docker` while the pinned version is
-  below `DOCKER_MIN_VERSION`, so the Docker path can be tested before 0.4.0.
+- `REEFRAME_TEST_ALLOW_DOCKER=1` allows `--docker` while `DOCKER_PUBLISHED`
+  is 0, so the Docker path can be tested before the image is published.
 
 `tests/e2e/run.sh` is the release check. It starts disposable Ubuntu 24.04
 and Debian 12 containers running systemd. On Ubuntu it installs, adds an RTSP

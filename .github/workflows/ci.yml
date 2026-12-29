@@ -31,7 +31,19 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Demo in plain mode
-        run: bash install.sh --demo --plain | tee demo.log
+        run: REEFRAME_LOG=demo-install.log bash install.sh --demo --plain | tee demo.log
+
+      - name: Summary shows the address, fingerprint and setup token, the log not the token
+        run: |
+          grep -q "Address *https://localhost:8080" demo.log
+          grep -q "Fingerprint *3F:A2:" demo.log
+          grep -q "Setup token *demo-7Kq2-Xv9P-mR4t" demo.log
+          grep -q "Compare this fingerprint" demo.log
+          grep -q "Setup token *(shown on screen, not logged)" demo-install.log
+          if grep -q "demo-7Kq2-Xv9P-mR4t" demo-install.log; then
+            echo "The setup token is in the log"
+            exit 1
+          fi
 
       - name: Plain output has no escape codes
         run: |
@@ -86,14 +98,14 @@ jobs:
             fi
           done
 
-      - name: --docker waits for the pinned version to reach DOCKER_MIN_VERSION
+      - name: --docker waits for the backend image to be published
         run: |
           if bash install.sh --plain --docker > gate.log 2>&1; then
             echo "Expected a refusal"
             exit 1
           fi
           cat gate.log
-          grep -q "The Docker install is available from Reeframe" gate.log
+          grep -q "The Docker install is not available yet" gate.log
           if [ "${{ matrix.image }}" = debian:12 ]; then
             grep -q "Debian 12 can only use the Docker install" gate.log
           fi
