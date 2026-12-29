@@ -20,7 +20,7 @@ It runs as a normal user and asks for sudo once (or runs directly as root). By d
 1. writes `/etc/reeframe/env` with `VMS_ENCRYPTION_KEY` and
    `VMS_AUTH__JWT_SECRET` (root only, generated once and never replaced),
 2. installs the backend package and starts `reeframe.service`,
-3. creates the admin account you enter (skipped if one exists),
+3. reads the backend's certificate fingerprint and its one-time setup token,
 4. writes `/etc/reeframe/frontend-defaults.json`, so the desktop app lists
    this computer as a site,
 5. installs the desktop app (`reeframe`, or "Reeframe" in the menu).
@@ -29,6 +29,24 @@ With `--no-desktop` it stops after step 3.
 
 The backend listens on all interfaces, port 8080 for the API and 8554 for
 RTSP, so other computers on your network can reach it.
+
+The backend serves HTTPS on port 8080 itself. Unless you configure a
+certificate, it creates a self-signed one on its first start. At the end the
+installer prints:
+
+- the site address, `https://localhost:8080` and the LAN address,
+- the certificate fingerprint (SHA-256 of the certificate). The Reeframe app
+  shows the fingerprint when it first connects to a site; accept only if the
+  two match. The app remembers it and refuses the site if it changes later.
+- the one-time setup token, while the backend has no admin yet. You create
+  the admin account in the app, and its first-run page asks for this token.
+  The token works once. The backend also keeps it in
+  `/var/lib/reeframe/setup-token` (readable by the service user only) and
+  writes it to its log.
+
+The token is shown on screen only, never in the install log. Backends from
+before built-in HTTPS answer on plain `http://`; the installer detects that
+and leaves out the fingerprint and token.
 
 Run the installer again to upgrade to the versions pinned in `install.sh`.
 Secrets, the database and recordings are kept. The log is
@@ -43,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/ins
 | Option | What it does |
 | --- | --- |
 | `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Available from Reeframe 0.4.0; see below. |
-| `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `http://<this machine's LAN address>:8080`; the summary prints that address. |
+| `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `https://<this machine's LAN address>:8080`; the summary prints that address. |
 | `--uninstall` | Remove whatever is installed: the backend (package or container) and the desktop app. Data and secrets stay. |
 | `--purge` | Also delete `/var/lib/reeframe` and `/etc/reeframe`, after you type `delete` |
 | `--plain` | No colours, animation or cursor movement |
@@ -66,8 +84,9 @@ Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
 
 For unattended installs, set `REEFRAME_ADMIN_USER` and
-`REEFRAME_ADMIN_PASSWORD` (at least 8 characters). `REEFRAME_CONFIRM_PURGE=yes`
-confirms `--purge` without asking.
+`REEFRAME_ADMIN_PASSWORD` (at least 8 characters). The installer then creates
+the admin itself with the setup token, which uses the token up.
+`REEFRAME_CONFIRM_PURGE=yes` confirms `--purge` without asking.
 
 ## Testing
 
