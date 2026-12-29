@@ -22,7 +22,7 @@ set -uo pipefail
 # ---------------------------------------------------------------------------
 INSTALLER_VERSION="0.2.0"
 REEFRAME_VERSION="0.3.0"
-BACKEND_VERSION="0.3.0"
+BACKEND_VERSION="0.4.0"
 FRONTEND_VERSION="0.3.0"
 
 BACKEND_REPO="reetmlabs/reeframe-backend"
@@ -31,10 +31,10 @@ DOCKER_IMAGE="ghcr.io/reetmlabs/reeframe-backend:$BACKEND_VERSION"
 DOCKER_CONTAINER="reeframe"
 DOCKER_LABEL="io.reeframe.installer"
 DOCKER_DOCS="https://docs.docker.com/engine/install/"
-# --docker installs need at least this backend version. The image is
-# published from 0.4.0; until BACKEND_VERSION reaches it, --docker stops
-# early and points to the package install.
-DOCKER_MIN_VERSION="0.4.0"
+# --docker needs the backend image for BACKEND_VERSION on GHCR. Backend 0.4.0
+# was released without one, so until this is 1, --docker stops early and
+# points to the package install.
+DOCKER_PUBLISHED=0
 
 BACKEND_PORT=8080
 # The backend serves HTTPS on its API port, with a self-signed certificate
@@ -1793,11 +1793,7 @@ show_failure() {
 # ---------------------------------------------------------------------------
 
 # True when version $1 is lower than version $2.
-version_lt() {
-  [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1) == "$1" ]]
-}
-
-# --docker is available once BACKEND_VERSION reaches DOCKER_MIN_VERSION.
+# --docker is available once DOCKER_PUBLISHED is 1.
 # REEFRAME_TEST_ALLOW_DOCKER=1 skips this check, for the end-to-end tests.
 docker_gate() {
   ((USE_DOCKER)) && [[ $MODE == install ]] && ((!DEMO)) || return 0
@@ -1805,11 +1801,11 @@ docker_gate() {
     log "REEFRAME_TEST_ALLOW_DOCKER=1: Docker version check skipped"
     return 0
   }
-  version_lt "$BACKEND_VERSION" "$DOCKER_MIN_VERSION" || return 0
-  log "--docker refused: $BACKEND_VERSION is below $DOCKER_MIN_VERSION"
-  ui_error "The Docker install is available from Reeframe $DOCKER_MIN_VERSION. This installer sets up $REEFRAME_VERSION."
+  ((DOCKER_PUBLISHED)) && return 0
+  log "--docker refused: no Docker image is published for backend $BACKEND_VERSION"
+  ui_error "The Docker install is not available yet: there is no Docker image for backend $BACKEND_VERSION."
   if is_debian12; then
-    ui_note "Debian 12 can only use the Docker install. Until $DOCKER_MIN_VERSION, use Ubuntu 24.04 for this release."
+    ui_note "Debian 12 can only use the Docker install. Until the image is published, use Ubuntu 24.04 for this release."
   else
     ui_note "For now, install the packages: run the installer without --docker."
   fi
@@ -1828,7 +1824,7 @@ debian12_gate() {
   is_debian12 || return 0
   log "native install refused on Debian 12: the backend package needs glibc 2.38"
   ui_error "The Reeframe backend package needs glibc 2.38 or newer. Debian 12 has glibc 2.36, so the package cannot run here."
-  ui_note "On Debian 12, run the backend in Docker instead: install.sh --docker (available from Reeframe $DOCKER_MIN_VERSION)."
+  ui_note "On Debian 12, run the backend in Docker instead: install.sh --docker (once its Docker image is published)."
   ui_note "curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --docker"
   ui_note "Ubuntu 24.04 runs the package directly."
   exit 2
@@ -1849,8 +1845,8 @@ Supported: Ubuntu 24.04 on x86_64, and Debian 12 on x86_64 with --docker
 and data are kept.
 
 Options:
-  --docker          Run the backend in Docker (available from Reeframe
-                    $DOCKER_MIN_VERSION; this installer sets up $REEFRAME_VERSION)
+  --docker          Run the backend in Docker (not available until the
+                    backend $BACKEND_VERSION image is published)
   --no-desktop      Install only the backend, without the desktop app
   --uninstall       Remove the backend and the desktop app, keep data
   --purge           Also delete $DATA_DIR and $ETC_DIR (asks first)
@@ -1874,7 +1870,7 @@ Testing:
                     Take the .deb files and SHA256SUMS* from this folder
                     instead of GitHub Releases
   REEFRAME_TEST_ALLOW_DOCKER=1
-                    Allow --docker before Reeframe $DOCKER_MIN_VERSION
+                    Allow --docker before its image is published
   REEFRAME_DOCKER_IMAGE
                     Use this image with --docker instead of the pinned one
   REEFRAME_DEMO_URL With --demo, really download this URL in the first
