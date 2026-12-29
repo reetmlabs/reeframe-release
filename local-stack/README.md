@@ -42,7 +42,7 @@ Everything lives in `~/.local/share/reeframe-stack` (set
 | Path | Content |
 | --- | --- |
 | `passwords` | Every sign-in the script created: name, URL, user, password. Mode 600. `status` prints the path, never a password. |
-| `backend-N/` | `reeframe.toml`, `env` (the backend's `VMS_ENCRYPTION_KEY` and `VMS_AUTH__JWT_SECRET`, mode 600, created once), database, `recordings/`, and after enrollment `site_identity.json` |
+| `backend-N/` | `reeframe.toml`, `env` (the backend's `VMS_ENCRYPTION_KEY` and `VMS_AUTH__JWT_SECRET`, mode 600, created once), database, `recordings/`, the API certificate in `tls/`, the setup token until the admin exists, and after enrollment `site_identity.json` |
 | `coordinator/` | The Coordinator's database and its two key files (mode 600, created by the Coordinator) |
 | `tls/` | A test CA and a certificate for `localhost`, used only by the TLS proxy in front of the Coordinator |
 | `desktop/` | The app's `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`, so your normal app settings stay untouched |
@@ -80,9 +80,9 @@ The backends serve HTTPS with the self-signed certificate each one creates on
 its first start. When a backend is up, the script records its certificate
 fingerprint and public key in `run/`, prints the fingerprint (`up` and
 `status`), and from then on talks to that backend only if the key still
-matches. It creates the first admin with the backend's one-time setup token,
-read from `backend-N/setup-token` or, failing that, from the backend's log
-(`REEFRAME_STACK_SETUP_TOKEN_FILE` changes the file name). A backend from
+matches. Each backend's `data_dir` is its own folder, so the certificate is in
+`backend-N/tls/` and the one-time setup token in `backend-N/setup-token`. The
+script creates the first admin with that token. A backend from
 before built-in HTTPS answers on plain `http://`; the script detects that and
 uses it without a token.
 
@@ -128,7 +128,7 @@ the `backend-1` password from the `passwords` file.
 - [ ] The app shows the certificate fingerprint on the first connect, and it
       matches the one `up` printed. After accepting, the next connect does not
       ask again.
-- [ ] After `stack.sh down`, deleting the backend's certificate and key and `up a --no-build`,
+- [ ] After `stack.sh down`, deleting `backend-1/tls/` and `up a --no-build`,
       the backend has a new certificate and the app refuses the site with a
       warning.
 - [ ] Sign in works; a wrong password is refused.

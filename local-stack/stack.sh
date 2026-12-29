@@ -34,10 +34,10 @@ COORD_PORT=8443         # Coordinator API, plain HTTP
 COORD_TLS_PORT=8444     # TLS proxy in front of it, for the backends
 COORD_QUIC_PORT=8445    # kept unused, so backends use the WebSocket channel
 COORD_API="http://127.0.0.1:$COORD_PORT"
-# The backend serves HTTPS on its API port with a self-signed certificate and
-# writes a one-time setup token on its first start. Older backends serve
-# plain HTTP and need no token; start_backend finds out which one runs.
-BACKEND_SETUP_TOKEN_FILE=${REEFRAME_STACK_SETUP_TOKEN_FILE:-setup-token}
+# The backend serves HTTPS on its API port with a self-signed certificate in
+# <data_dir>/tls/ and, with no users yet, keeps a one-time setup token in
+# <data_dir>/setup-token. data_dir is the backend's own folder here. Older
+# backends serve plain HTTP and need no token; start_backend finds out which.
 COORD_TLS_URL="https://localhost:$COORD_TLS_PORT"
 
 RUN="$DATA/run"
@@ -316,18 +316,13 @@ wait_backend() {
   return 1
 }
 
-# The one-time setup token of backend N: from the file it writes, else from
-# its log. Empty when there is none (an older backend, or an admin exists).
+# The one-time setup token of backend N, from <data_dir>/setup-token. Empty
+# when there is none (an older backend, or an admin exists).
 backend_setup_token() {
-  local dir f
-  dir=$(backend_dir "$1")
-  for f in "$dir/$BACKEND_SETUP_TOKEN_FILE" "$dir/data/$BACKEND_SETUP_TOKEN_FILE"; do
-    if [[ -r $f ]]; then
-      tr -d '[:space:]' <"$f"
-      return 0
-    fi
-  done
-  sed -n 's/.*[Ss]etup token[^A-Za-z0-9]*\([A-Za-z0-9._~+/=-]\{8,\}\).*/\1/p' "$LOGS/backend-$1.log" 2>/dev/null | tail -n 1
+  local f
+  f="$(backend_dir "$1")/setup-token"
+  [[ -r $f ]] && tr -d '[:space:]' <"$f"
+  return 0
 }
 
 # write_backend_config N MODE: MODE is local (standalone) or coordinator.
@@ -338,7 +333,7 @@ write_backend_config() {
   ensure_backend_env "$dir"
   {
     printf '# Written by local-stack/stack.sh on every start. Keys are in ./env.\n'
-    printf 'log_level = "info"\n\n'
+    printf 'log_level = "info"\ndata_dir = "%s"\n\n' "$dir"
     printf '[database]\nurl = "sqlite://%s/reeframe.db?mode=rwc"\n\n' "$dir"
     printf '[media]\nrecording_dir = "%s/recordings"\nopenh264_path = "%s/openh264/libopenh264.so"\n\n' "$dir" "$DATA"
     printf '[api]\nbind = "127.0.0.1:%s"\n\n' "$(backend_port "$n")"
@@ -412,7 +407,7 @@ ensure_backend_admin() {
       ;;
     409) warn "$name already has users, but its admin password is not in $PASSWORDS; run stack.sh reset to start over" ;;
     *)
-      [[ -z $token ]] && warn "$name: no setup token in $(backend_dir "$n")/$BACKEND_SETUP_TOKEN_FILE or $LOGS/$name.log"
+      [[ -z $token ]] && warn "$name: no setup token in $(backend_dir "$n")/setup-token"
       die "$name: POST /auth/setup answered $code: $(head -c 300 "$out")"
       ;;
   esac
