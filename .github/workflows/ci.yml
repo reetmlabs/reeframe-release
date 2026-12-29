@@ -98,14 +98,14 @@ jobs:
             fi
           done
 
-      - name: --docker waits for the pinned version to reach DOCKER_MIN_VERSION
+      - name: --docker waits for the backend image to be published
         run: |
           if bash install.sh --plain --docker > gate.log 2>&1; then
             echo "Expected a refusal"
             exit 1
           fi
           cat gate.log
-          grep -q "The Docker install is available from Reeframe" gate.log
+          grep -q "The Docker install is not available yet" gate.log
           if [ "${{ matrix.image }}" = debian:12 ]; then
             grep -q "Debian 12 can only use the Docker install" gate.log
           fi

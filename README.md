@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/ins
 
 | Option | What it does |
 | --- | --- |
-| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Available from Reeframe 0.4.0; see below. |
+| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Not available until the backend image is published; see below. |
 | `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `https://<this machine's LAN address>:8080`; the summary prints that address. |
 | `--uninstall` | Remove whatever is installed: the backend (package or container) and the desktop app. Data and secrets stay. |
 | `--purge` | Also delete `/var/lib/reeframe` and `/etc/reeframe`, after you type `delete` |
@@ -88,11 +88,11 @@ package: on Debian 12 the installer refuses the package install and points to
 `--docker`, which runs the Ubuntu 24.04 based image. The desktop app is still
 installed as a package next to it, unless you pass `--no-desktop`.
 
-Reeframe 0.3.0 ships only the `.deb` packages, and the Docker image is
-published from 0.4.0. Until then `--docker` stops right away and points to the
-package install, so on Debian 12 this installer has no way to set up 0.3.0:
-use Ubuntu 24.04 for this release. The installer turns it on once `BACKEND_VERSION` reaches
-`DOCKER_MIN_VERSION`, both at the top of `install.sh`.
+Backend 0.4.0 was released without a Docker image on GHCR. Until one is
+published, `--docker` stops right away and points to the package install, so
+on Debian 12 this installer has no way to set up this release: use Ubuntu
+24.04. The installer turns `--docker` on when `DOCKER_PUBLISHED` at the top of
+`install.sh` is set to 1.
 
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
@@ -122,8 +122,8 @@ These options exist for testing packages before they are released:
   the backend and frontend sums can sit side by side (for example
   `SHA256SUMS` and `SHA256SUMS.frontend`).
 - `REEFRAME_DOCKER_IMAGE=<image>` uses another image with `--docker`.
-- `REEFRAME_TEST_ALLOW_DOCKER=1` allows `--docker` while the pinned version is
-  below `DOCKER_MIN_VERSION`, so the Docker path can be tested before 0.4.0.
+- `REEFRAME_TEST_ALLOW_DOCKER=1` allows `--docker` while `DOCKER_PUBLISHED`
+  is 0, so the Docker path can be tested before the image is published.
 
 `tests/e2e/run.sh` is the release check. It starts disposable Ubuntu 24.04
 and Debian 12 containers running systemd. On Ubuntu it installs, adds an RTSP

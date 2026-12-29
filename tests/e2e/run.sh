@@ -14,7 +14,7 @@
 #
 # With --docker-image it also tests --docker in both containers. It sets
 # REEFRAME_TEST_ALLOW_DOCKER=1, so --docker is tested even while the pinned
-# version is below DOCKER_MIN_VERSION.
+# image is not published (DOCKER_PUBLISHED=0).
 #
 # Usage:
 #   tests/e2e/run.sh [--packages DIR] [--docker-image IMAGE] [--keep]
