@@ -70,11 +70,21 @@ with `cmake --build build-redesign --target reeframe-fe`.
 
 | Process | Address |
 | --- | --- |
-| backend 1, 2, 3 | API `http://127.0.0.1:8090`, `8091`, `8092`; RTSP restream 8590, 8591, 8592; WebRTC UDP 8690, 8691, 8692 |
+| backend 1, 2, 3 | API `https://127.0.0.1:8090`, `8091`, `8092`; RTSP restream 8590, 8591, 8592; WebRTC UDP 8690, 8691, 8692 |
 | Coordinator | API `http://127.0.0.1:8443` (plain HTTP) |
 | TLS proxy | `https://localhost:8444`, in front of the Coordinator |
 
 Everything listens on 127.0.0.1 only. Port 8080 is left alone.
+
+The backends serve HTTPS with the self-signed certificate each one creates on
+its first start. When a backend is up, the script records its certificate
+fingerprint and public key in `run/`, prints the fingerprint (`up` and
+`status`), and from then on talks to that backend only if the key still
+matches. It creates the first admin with the backend's one-time setup token,
+read from `backend-N/setup-token` or, failing that, from the backend's log
+(`REEFRAME_STACK_SETUP_TOKEN_FILE` changes the file name). A backend from
+before built-in HTTPS answers on plain `http://`; the script detects that and
+uses it without a token.
 
 The backend only accepts a Coordinator URL that starts with `https://`, so the
 backends enroll and keep their control channel through the TLS proxy, and
@@ -112,9 +122,15 @@ live view work without it.
 local-stack/stack.sh up a
 ```
 
-In the app, add the site `http://127.0.0.1:8090` and sign in as `admin` with
+In the app, add the site `https://127.0.0.1:8090` and sign in as `admin` with
 the `backend-1` password from the `passwords` file.
 
+- [ ] The app shows the certificate fingerprint on the first connect, and it
+      matches the one `up` printed. After accepting, the next connect does not
+      ask again.
+- [ ] After `stack.sh down`, deleting the backend's certificate and key and `up a --no-build`,
+      the backend has a new certificate and the app refuses the site with a
+      warning.
 - [ ] Sign in works; a wrong password is refused.
 - [ ] Add a real RTSP camera; it shows as online.
 - [ ] Live view plays; switching the grid layout keeps playing.
@@ -166,7 +182,7 @@ Sign in to the Coordinator as in B.
 - [ ] With `up c 3`: the Coordinator refuses the third site with
       `Community supports up to 2 sites (pro_required)`. `up` prints this, and
       `status` shows it. Backend 3 still runs on its own at
-      `http://127.0.0.1:8092`, so you can add it in the app directly with its
+      `https://127.0.0.1:8092`, so you can add it in the app directly with its
       `backend-3` password. Check how the app shows the Pro message.
 - [ ] `stack.sh stop-backend 2`: Site 2 goes offline in the app while Site 1
       keeps playing; `stack.sh start-backend 2`: it comes back online.
