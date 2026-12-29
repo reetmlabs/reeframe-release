@@ -37,12 +37,22 @@ DOCKER_DOCS="https://docs.docker.com/engine/install/"
 DOCKER_MIN_VERSION="0.4.0"
 
 BACKEND_PORT=8080
-API_URL="http://localhost:$BACKEND_PORT"
+# The backend serves HTTPS on its API port, with a self-signed certificate
+# unless one is configured. Backends before that serve plain HTTP, so
+# wait_for_backend tries https first and keeps whichever answers.
+API_URL="https://localhost:$BACKEND_PORT"
 ETC_DIR="/etc/reeframe"
 ENV_FILE="$ETC_DIR/env"
 FRONTEND_DEFAULTS="$ETC_DIR/frontend-defaults.json"
-FRONTEND_DEFAULTS_JSON='{"sites":[{"name":"This computer","url":"http://localhost:8080"}]}'
 DATA_DIR="/var/lib/reeframe"
+# On a fresh install the backend writes a one-time setup token here (0600,
+# service user). POST /auth/setup needs it; the backend deletes it after use.
+SETUP_TOKEN_FILE="$DATA_DIR/setup-token"
+SETUP_TOKEN_WAIT=30
+# Prints the certificate fingerprint (SHA-256 of the leaf certificate DER,
+# uppercase hex pairs separated by ':').
+DAEMON_BIN="vms-daemon"
+FINGERPRINT_ARGS=(fingerprint)
 INSTALL_LOG="/var/log/reeframe-install.log"
 HEALTH_TIMEOUT=120
 
@@ -85,12 +95,13 @@ COLS=80
 NOW_US=0
 ADMIN_USER=""
 ADMIN_PASSWORD=""
+CERT_FINGERPRINT=""
+SETUP_TOKEN=""
 
 C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_CYAN=""
 CUR_HIDE="" CUR_SHOW="" EL="" CUU1=""
 GRADIENT=()
 ICON_RUN="" ICON_OK="" ICON_WARN="" ICON_FAIL=""
-MASK="*"
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -169,7 +180,6 @@ ui_init() {
 
   ensure_utf8
   ICON_RUN="⏳" ICON_OK="✅" ICON_WARN="⚠️" ICON_FAIL="❌"
-  MASK="•"
 
   if tput sgr0 >/dev/null 2>&1; then
     C_RESET=$(tput sgr0)
@@ -381,7 +391,11 @@ ui_box() {
   printf '  %s%s%s%s%s\n' "$color" "$bl" "$REPLY" "$br" "$C_RESET"
 
   log "[$title]"
-  for text in "${texts[@]}"; do log "  $text"; done
+  for text in "${texts[@]}"; do
+    # The setup token is shown on screen only.
+    [[ -n $SETUP_TOKEN ]] && text=${text//"$SETUP_TOKEN"/(shown on screen, not logged)}
+    log "  $text"
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -687,40 +701,10 @@ prompt_line() {
   REPLY=${answer:-$def}
 }
 
-# Read a secret, echoing a mask character per key, in REPLY.
-prompt_masked() {
-  local c s=""
-  prompt_label "$1"
-  printf '%s' "$REPLY" >/dev/tty
-  TTY_SAVED=$(stty -g </dev/tty 2>/dev/null || true)
-  stty -echo -icanon min 1 time 0 </dev/tty 2>/dev/null
-  while IFS= read -r -n 1 c </dev/tty; do
-    case $c in
-      '') break ;;
-      $'\x7f' | $'\b')
-        if [[ -n $s ]]; then
-          s=${s%?}
-          printf '\b \b' >/dev/tty
-        fi
-        ;;
-      $'\e') read -r -n 2 -t 0.01 _ </dev/tty ;;
-      [[:cntrl:]]) ;;
-      *)
-        s+=$c
-        printf '%s' "$MASK" >/dev/tty
-        ;;
-    esac
-  done
-  if [[ -n $TTY_SAVED ]]; then
-    stty "$TTY_SAVED" </dev/tty 2>/dev/null
-    TTY_SAVED=""
-  fi
-  printf '\n' >/dev/tty
-  REPLY=$s
-}
-
-# Ask for the admin account, or take it from REEFRAME_ADMIN_USER and
-# REEFRAME_ADMIN_PASSWORD. Sets ADMIN_USER and ADMIN_PASSWORD.
+# The admin account is created in the Reeframe app, with the one-time setup
+# token the summary prints. For unattended installs REEFRAME_ADMIN_USER and
+# REEFRAME_ADMIN_PASSWORD make the installer create it with that token
+# instead. Sets ADMIN_USER and ADMIN_PASSWORD (empty when the app does it).
 ask_admin() {
   ui_section "Administrator account"
 
@@ -734,50 +718,8 @@ ask_admin() {
     ui_note "Using the account from REEFRAME_ADMIN_USER / REEFRAME_ADMIN_PASSWORD ($ADMIN_USER)."
     return
   fi
-
-  if ! have_tty; then
-    if ((DEMO)); then
-      ADMIN_USER=${REEFRAME_ADMIN_USER:-admin}
-      ADMIN_PASSWORD="demo-password"
-      ui_note "No terminal to ask on; the demo continues with user '$ADMIN_USER'."
-      return
-    fi
-    ui_error "No terminal to ask for the admin password. Set REEFRAME_ADMIN_USER and REEFRAME_ADMIN_PASSWORD."
-    exit 1
-  fi
-
-  ui_note "This account signs in to Reeframe. The password needs at least 8 characters."
-  printf '\n' >/dev/tty
-
-  while :; do
-    prompt_line "Username" "${REEFRAME_ADMIN_USER:-admin}"
-    if [[ $REPLY =~ ^[A-Za-z0-9._@-]{1,64}$ ]]; then
-      ADMIN_USER=$REPLY
-      break
-    fi
-    ui_warn "Use 1 to 64 letters, digits, dots, dashes, underscores or @." >/dev/tty
-  done
-
-  local tries=0 first
-  while ((tries < 3)); do
-    tries=$((tries + 1))
-    prompt_masked "Password"
-    first=$REPLY
-    if ((${#first} < 8)); then
-      ui_warn "Too short: ${#first} characters, at least 8 needed." >/dev/tty
-      continue
-    fi
-    prompt_masked "Repeat password"
-    if [[ $REPLY != "$first" ]]; then
-      ui_warn "The passwords do not match. Try again." >/dev/tty
-      continue
-    fi
-    ADMIN_PASSWORD=$first
-    log "Admin user: $ADMIN_USER (password not logged)"
-    return
-  done
-  ui_error "No valid password after 3 attempts."
-  exit 1
+  ADMIN_USER="" ADMIN_PASSWORD=""
+  ui_note "You create the admin account in the Reeframe app. The summary at the end shows the one-time setup token it asks for."
 }
 
 # ---------------------------------------------------------------------------
@@ -869,14 +811,21 @@ demo_main() {
   run_step "Installing backend package" demo_work 2.4 "dpkg -i $backend_pkg (simulated)" || return
   run_step "Generating secrets" demo_work 0.5 "/etc/reeframe/env: kept existing secrets (simulated)" || return
   run_step "Starting reeframe.service" demo_start_service || return
-  run_step "Creating admin account" demo_work 0.8 "POST http://localhost:$BACKEND_PORT/auth/setup user=$ADMIN_USER password=(${#ADMIN_PASSWORD} characters) (simulated)" || return
+  run_step "Reading the certificate fingerprint and setup token" demo_first_run || return
   run_step "Writing desktop app defaults" demo_work 0.4 "/etc/reeframe/frontend-defaults.json (simulated)" || return
   run_step "Installing desktop app" demo_work 2.0 "dpkg -i $frontend_pkg (simulated)" || return
 }
 
+# Made-up values, so the summary looks like a real one.
+demo_first_run() {
+  demo_work 0.8 "$DAEMON_BIN ${FINGERPRINT_ARGS[*]} (simulated)" "cat $SETUP_TOKEN_FILE (simulated)" || return
+  CERT_FINGERPRINT="3F:A2:9C:41:D0:7B:E5:18:6A:C3:F4:92:0E:B7:5D:26:81:CC:4A:F0:39:DE:72:15:A8:6E:B1:04:97:2C:5F:E3"
+  SETUP_TOKEN="demo-7Kq2-Xv9P-mR4t"
+}
+
 demo_start_service() {
   demo_work 1.8 "systemctl enable --now reeframe.service (simulated)" \
-    "waiting for http://localhost:$BACKEND_PORT/health" || return
+    "waiting for $API_URL/health" || return
   step_warn "The backend listens on all interfaces, so other computers on your network can reach it"
 }
 
@@ -1203,10 +1152,27 @@ install_backend() {
   apt_get install "$WORKDIR/backend/$BACKEND_PKG"
 }
 
+# Find the scheme the local backend answers on and set API_URL to it. Only
+# the local connection skips certificate checks (-k); the summary shows the
+# fingerprint for the app to compare.
+find_api_url() {
+  local scheme
+  for scheme in https http; do
+    if curl -fsS -k -m 3 -o /dev/null "$scheme://localhost:$BACKEND_PORT/health" 2>/dev/null; then
+      API_URL="$scheme://localhost:$BACKEND_PORT"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# curl against the local backend: -k, as in find_api_url.
+api_curl() { curl -k "$@"; }
+
 wait_for_backend() { # hint for the error message
   local hint=$1 waited=0 state
   while ((waited < HEALTH_TIMEOUT)); do
-    if curl -fsS -m 3 -o /dev/null "$API_URL/health" 2>/dev/null; then
+    if find_api_url; then
       echo "Backend answered on $API_URL/health after ${waited}s"
       return 0
     fi
@@ -1226,7 +1192,7 @@ wait_for_backend() { # hint for the error message
   else
     as_root journalctl -u reeframe.service -n 30 --no-pager 2>&1
   fi
-  STEP_ERROR="The backend did not answer on $API_URL/health within ${HEALTH_TIMEOUT}s. See: $hint"
+  STEP_ERROR="The backend did not answer on https://localhost:$BACKEND_PORT/health within ${HEALTH_TIMEOUT}s. See: $hint"
   return 1
 }
 
@@ -1313,11 +1279,12 @@ json_escape() {
 }
 
 # Ask the backend whether an admin exists without creating one: /auth/setup
-# answers 409 once any user exists, and rejects an empty password otherwise.
+# answers 409 once any user exists, and rejects an empty body otherwise.
 # Returns 0 when an admin exists, 1 when not, 2 when the backend is down.
 admin_probe() {
   local code
-  code=$(printf '{"username":"","password":""}' | curl -s -m 5 -o /dev/null -w '%{http_code}' \
+  find_api_url || return 2
+  code=$(printf '{"username":"","password":""}' | api_curl -s -m 5 -o /dev/null -w '%{http_code}' \
     -X POST -H 'content-type: application/json' --data-binary @- "$API_URL/auth/setup" 2>/dev/null)
   case $code in
     409) return 0 ;;
@@ -1326,24 +1293,29 @@ admin_probe() {
   esac
 }
 
+# Only for REEFRAME_ADMIN_USER / REEFRAME_ADMIN_PASSWORD: create the admin
+# with the setup token, which uses it up.
 create_admin() {
   if ((ADMIN_SKIP)); then
     echo "An admin already exists; not creating one"
     ADMIN_RESULT="existing"
     return 0
   fi
-  local user pass code out="$WORKDIR/setup.json" msg
+  local user pass token code out="$WORKDIR/setup.json" msg
   json_escape "$ADMIN_USER"
   user=$REPLY
   json_escape "$ADMIN_PASSWORD"
   pass=$REPLY
-  code=$(printf '{"username":"%s","password":"%s"}' "$user" "$pass" |
-    curl -sS -m 30 -o "$out" -w '%{http_code}' -X POST \
+  json_escape "$SETUP_TOKEN"
+  token=$REPLY
+  code=$(printf '{"username":"%s","password":"%s","setup_token":"%s"}' "$user" "$pass" "$token" |
+    api_curl -sS -m 30 -o "$out" -w '%{http_code}' -X POST \
       -H 'content-type: application/json' --data-binary @- "$API_URL/auth/setup")
   case $code in
     200 | 201)
-      echo "Created admin '$ADMIN_USER'"
+      echo "Created admin '$ADMIN_USER' with the setup token"
       ADMIN_RESULT="created"
+      SETUP_TOKEN=""
       ;;
     409)
       echo "An admin already exists; not creating one"
@@ -1361,8 +1333,81 @@ create_admin() {
   rm -f -- "$out"
 }
 
+# The certificate fingerprint in CERT_FINGERPRINT: from the daemon's CLI,
+# else from the certificate the local backend serves (needs openssl).
+read_fingerprint() {
+  local out="" re='([0-9A-F]{2}:){31}[0-9A-F]{2}'
+  CERT_FINGERPRINT=""
+  if ((USE_DOCKER)); then
+    out=$(as_root timeout 20 docker exec "$DOCKER_CONTAINER" "$DAEMON_BIN" "${FINGERPRINT_ARGS[@]}" 2>&1)
+  elif command -v runuser >/dev/null 2>&1; then
+    # Same settings as reeframe.service: the env file, as the service user.
+    out=$(as_root bash -c 'set -a; [ -r "$1" ] && . "$1"; set +a; shift; exec timeout 20 runuser -u reeframe -- "$@"' \
+      sh "$ENV_FILE" "$DAEMON_BIN" "${FINGERPRINT_ARGS[@]}" 2>&1)
+  fi
+  [[ $out =~ $re ]] && CERT_FINGERPRINT=${BASH_REMATCH[0]}
+  if [[ -n $CERT_FINGERPRINT ]]; then
+    echo "Fingerprint from $DAEMON_BIN ${FINGERPRINT_ARGS[*]}: $CERT_FINGERPRINT"
+    return 0
+  fi
+  echo "$DAEMON_BIN ${FINGERPRINT_ARGS[*]} gave no fingerprint: $(head -c 300 <<<"$out")"
+  command -v openssl >/dev/null 2>&1 || return 1
+  out=$(openssl s_client -connect "127.0.0.1:$BACKEND_PORT" -servername localhost </dev/null 2>/dev/null |
+    openssl x509 -noout -fingerprint -sha256 2>/dev/null)
+  out=${out^^}
+  [[ $out =~ $re ]] || return 1
+  CERT_FINGERPRINT=${BASH_REMATCH[0]}
+  echo "Fingerprint of the served certificate: $CERT_FINGERPRINT"
+}
+
+# Wait for the setup token the backend writes on its first start, into
+# SETUP_TOKEN. The token is never written to the log.
+read_setup_token() {
+  local waited=0 token
+  SETUP_TOKEN=""
+  while ((waited < SETUP_TOKEN_WAIT)); do
+    token=$(as_root cat -- "$SETUP_TOKEN_FILE" 2>/dev/null) || token=""
+    token=${token//[[:space:]]/}
+    if [[ $token =~ ^[A-Za-z0-9._~+/=-]{8,512}$ ]]; then
+      SETUP_TOKEN=$token
+      echo "Read the setup token from $SETUP_TOKEN_FILE (${#token} characters, not logged)"
+      return 0
+    fi
+    # The admin may have been created meanwhile, which deletes the token.
+    admin_probe && return 2
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+# What the summary needs for the first sign-in: the certificate fingerprint
+# and, while no admin exists, the setup token.
+read_first_run() {
+  if [[ $API_URL != https://* ]]; then
+    echo "The backend answers on $API_URL; this version has no built-in HTTPS or setup token"
+    return 0
+  fi
+  read_fingerprint ||
+    step_warn "Could not read the certificate fingerprint. Show it with: $DAEMON_BIN ${FINGERPRINT_ARGS[*]}"
+  if ((ADMIN_SKIP)); then
+    echo "An admin already exists, so there is no setup token"
+    return 0
+  fi
+  read_setup_token
+  case $? in
+    0) ;;
+    2)
+      echo "An admin was created meanwhile; no setup token is left"
+      ADMIN_SKIP=1
+      ;;
+    *) step_warn "No setup token in $SETUP_TOKEN_FILE after ${SETUP_TOKEN_WAIT}s. The backend log shows it" ;;
+  esac
+  return 0
+}
+
 write_frontend_defaults() {
-  printf '%s' "$FRONTEND_DEFAULTS_JSON" |
+  printf '{"sites":[{"name":"This computer","url":"%s"}]}' "$API_URL" |
     as_root sh -c 'umask 022; install -d -m 0755 "$1" && cat >"$2.tmp" && chmod 0644 "$2.tmp" && mv -f "$2.tmp" "$2"' \
       sh "$ETC_DIR" "$FRONTEND_DEFAULTS" || {
     STEP_ERROR="Could not write $FRONTEND_DEFAULTS"
@@ -1411,6 +1456,9 @@ install_main() {
   else
     ask_admin
   fi
+  # The installer creates the admin only with REEFRAME_ADMIN_PASSWORD.
+  local admin_step=0
+  ((!ADMIN_SKIP)) && [[ -n $ADMIN_PASSWORD ]] && admin_step=1 STEP_TOTAL=$((STEP_TOTAL + 1))
   get_root
 
   ui_section "Installing"
@@ -1440,7 +1488,10 @@ install_main() {
     run_step "$backend_title" install_backend || return
     run_step "Starting reeframe.service" start_service || return
   fi
-  run_step "Creating admin account" create_admin || return
+  run_step "Reading the certificate fingerprint and setup token" read_first_run || return
+  if ((admin_step)); then
+    run_step "Creating admin account" create_admin || return
+  fi
   if ((NO_DESKTOP)); then
     log "--no-desktop: skipping the desktop app${FRONTEND_OLD:+ (installed $FRONTEND_OLD is left as it is)}"
     return 0
@@ -1597,17 +1648,32 @@ show_summary() {
     return
   fi
 
+  local scheme=${API_URL%%://*}
   rows+=($'Address\t'"$API_URL")
   local_ip
-  local lan_url="http://<this machine's address>:$BACKEND_PORT"
+  local lan_url="$scheme://<this machine's address>:$BACKEND_PORT"
   if [[ -n $REPLY ]]; then
-    lan_url="http://$REPLY:$BACKEND_PORT"
+    lan_url="$scheme://$REPLY:$BACKEND_PORT"
     rows+=($'\t'"$lan_url (local network)")
   fi
+  if [[ -n $CERT_FINGERPRINT ]]; then
+    # 95 characters: two rows of 16 pairs keep the box narrow.
+    rows+=($'Fingerprint\t'"${CERT_FINGERPRINT:0:47}")
+    rows+=($'\t'"${CERT_FINGERPRINT:48}")
+  fi
+  [[ -n $SETUP_TOKEN ]] && rows+=($'Setup token\t'"$SETUP_TOKEN")
   case $ADMIN_RESULT in
     created) rows+=($'Admin\t'"$ADMIN_USER") ;;
     existing) rows+=($'Admin\t'"an admin already existed; sign in with it") ;;
-    *) rows+=($'Admin\t'"$ADMIN_USER") ;;
+    *)
+      if ((ADMIN_SKIP)); then
+        rows+=($'Admin\t'"an admin already exists; sign in with it")
+      elif [[ -n $SETUP_TOKEN ]]; then
+        rows+=($'Admin\t'"create it in the app with the setup token")
+      else
+        rows+=($'Admin\t'"create it in the app when it first connects")
+      fi
+      ;;
   esac
   if ((NO_DESKTOP)); then
     rows+=($'Connect\t'"From another PC, open the Reeframe app and")
@@ -1633,6 +1699,13 @@ show_summary() {
     color=$C_YELLOW
   fi
   ui_box "$color" "$title" "${rows[@]}"
+  if [[ -n $CERT_FINGERPRINT || -n $SETUP_TOKEN ]]; then
+    printf '\n'
+    [[ -n $CERT_FINGERPRINT ]] &&
+      ui_note "Compare this fingerprint with the one the Reeframe app shows when it first connects to this site. Accept only if they match."
+    [[ -n $SETUP_TOKEN ]] &&
+      ui_note "The app's first-run page asks for the setup token. It works once, to create the admin account."
+  fi
   if ((DEMO)); then
     printf '\n  %sThis was a demo. Nothing was downloaded, installed or changed.%s\n\n' "$C_YELLOW" "$C_RESET"
   else
@@ -1726,7 +1799,8 @@ Options:
 
 Environment:
   REEFRAME_ADMIN_USER, REEFRAME_ADMIN_PASSWORD
-                    Admin account to create, instead of asking
+                    Create this admin account with the setup token,
+                    instead of leaving it to the app
   REEFRAME_CONFIRM_PURGE=yes
                     Confirm --purge without asking
   NO_COLOR          Same as --plain when set
