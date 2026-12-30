@@ -88,11 +88,9 @@ package: on Debian 12 the installer refuses the package install and points to
 `--docker`, which runs the Ubuntu 24.04 based image. The desktop app is still
 installed as a package next to it, unless you pass `--no-desktop`.
 
-Backend 0.4.0 was released without a Docker image on GHCR. Until one is
-published, `--docker` stops right away and points to the package install, so
-on Debian 12 this installer has no way to set up this release: use Ubuntu
-24.04. The installer turns `--docker` on when `DOCKER_PUBLISHED` at the top of
-`install.sh` is set to 1.
+`--docker` runs `ghcr.io/reetmlabs/reeframe-backend:0.4.1`. For a backend
+release without an image, `DOCKER_PUBLISHED=0` at the top of `install.sh`
+makes `--docker` stop right away and point to the package install.
 
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
