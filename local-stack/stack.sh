@@ -421,7 +421,8 @@ backend_token() {
 }
 
 # The backend copies some settings into its database on the first start, and
-# from then on the stored value wins over reeframe.toml. auth.mode changes
+# from then on the stored value wins over reeframe.toml (older backends also
+# stored auth.mode and the binds). auth.mode changes
 # between setups, so set the stored values through the API and restart when
 # they differ.
 sync_backend_settings() {
@@ -438,9 +439,11 @@ sync_backend_settings() {
     --arg rec "$(backend_dir "$n")/recordings" \
     '{"auth.mode": $mode, "api.bind": $api, "rtsp.bind": $rtsp, "media.recording_dir": $rec}')
   current=$(bcurl "$n" -fsS "$url/system/settings" -H "authorization: Bearer $token" |
-    jq -c 'map({(.key): .value}) | add') || die "backend-$n: GET /system/settings failed"
+    jq -c 'map({(.key): .value}) | add // {}') || die "backend-$n: GET /system/settings failed"
+  # Only keys the backend stores: newer backends keep auth.mode and the binds
+  # in reeframe.toml alone, and refuse unknown keys.
   patch=$(jq -cn --argjson want "$want" --argjson cur "$current" \
-    '$want | with_entries(select(.value != $cur[.key]))')
+    '$want | with_entries(select((.key | in($cur)) and .value != $cur[.key]))')
   [[ $patch == "{}" ]] && return 0
   say "backend-$n: updating stored settings $(jq -r 'keys | join(", ")' <<<"$patch") and restarting"
   bcurl "$n" -fsS -o /dev/null -X PATCH "$url/system/settings" -H "authorization: Bearer $token" \
