@@ -29,6 +29,8 @@ FRONTEND_SRC=${REEFRAME_FRONTEND_DIR:-$PARENT/ReeframeDesign/frontend-redesign}
 FRONTEND_BUILD=${REEFRAME_FRONTEND_BUILD:-$FRONTEND_SRC/build-redesign}
 RELAY_SRC=${REEFRAME_RELAY_DIR:-$PARENT/ReeframeRelay}
 WEB_BUILD=${REEFRAME_WEB_DIR:-$PARENT/ReeframeWeb/build}
+# The web app's Content Security Policy, as its container sends it.
+WEB_CSP=${REEFRAME_WEB_CSP:-$(dirname "$WEB_BUILD")/container/csp.txt}
 DATA=${REEFRAME_STACK_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/reeframe-stack}
 MIN_FREE_GB=${REEFRAME_STACK_MIN_FREE_GB:-30}
 # Added to every port below, so a second stack (with its own
@@ -47,8 +49,8 @@ COORD_TLS_PORT=$((8444 + PORT_OFFSET))        # TLS proxy in front of it, for th
 COORD_QUIC_PORT=$((8445 + PORT_OFFSET))       # kept unused, so backends use the WebSocket channel
 COORD_API="http://127.0.0.1:$COORD_PORT"
 
-# Setup W. Traefik listens on 127.0.0.1:443 for app.localhost,
-# coordinator.localhost and turn.localhost (TURNS), with a certificate from
+# Setup W. Traefik listens on 127.0.0.1:443 for app.reeframe.localhost,
+# coordinator.reeframe.localhost and turn.localhost (TURNS), with a certificate from
 # the stack's test CA. The other services stay on loopback.
 HTTPS_PORT=${REEFRAME_STACK_HTTPS_PORT:-443}
 WEB_PORT=$((8446 + PORT_OFFSET))              # static file server for the web app
@@ -66,8 +68,8 @@ if ((PORT_OFFSET)); then CONTAINER_PREFIX+="-$PORT_OFFSET"; fi
 CONTAINER_LABEL="io.reeframe.local-stack"
 HTTPS_SUFFIX=""
 if [[ $HTTPS_PORT != 443 ]]; then HTTPS_SUFFIX=":$HTTPS_PORT"; fi
-APP_URL="https://app.localhost$HTTPS_SUFFIX"
-COORD_PUBLIC_URL="https://coordinator.localhost$HTTPS_SUFFIX"
+APP_URL="https://app.reeframe.localhost$HTTPS_SUFFIX"
+COORD_PUBLIC_URL="https://coordinator.reeframe.localhost$HTTPS_SUFFIX"
 # The backend serves HTTPS on its API port with a self-signed certificate in
 # <data_dir>/tls/ and, with no users yet, keeps a one-time setup token in
 # <data_dir>/setup-token. data_dir is the backend's own folder here. Older
@@ -281,17 +283,21 @@ ensure_tls() {
   ) || die "cannot create the test certificates in $TLS"
 }
 
-# A certificate for app.localhost, coordinator.localhost and turn.localhost
+# A certificate for app.reeframe.localhost, coordinator.reeframe.localhost and turn.localhost
 # from the same CA, for Traefik in setup W.
 ensure_web_tls() {
   ensure_tls
-  [[ -f $TLS/web.pem && -f $TLS/web.key ]] && return 0
+  # A certificate from before the reeframe.localhost names is replaced.
+  if [[ -f $TLS/web.pem && -f $TLS/web.key &&
+    $(openssl x509 -in "$TLS/web.pem" -noout -checkhost coordinator.reeframe.localhost 2>/dev/null) == *"does match"* ]]; then
+    return 0
+  fi
   (
     umask 077
     cd "$TLS"
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-      -subj "/CN=app.localhost" -keyout web.key -out web.csr 2>/dev/null
-    printf 'subjectAltName=DNS:app.localhost,DNS:coordinator.localhost,DNS:turn.localhost\nextendedKeyUsage=serverAuth\n' >web.ext
+      -subj "/CN=app.reeframe.localhost" -keyout web.key -out web.csr 2>/dev/null
+    printf 'subjectAltName=DNS:app.reeframe.localhost,DNS:coordinator.reeframe.localhost,DNS:turn.localhost\nextendedKeyUsage=serverAuth\n' >web.ext
     openssl x509 -req -in web.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
       -days 397 -extfile web.ext -out web.pem 2>/dev/null
   ) || die "cannot create the web certificate in $TLS"
@@ -720,6 +726,7 @@ ensure_turn_secret() {
 # TURN on TCP and TURNS (SNI turn.localhost) through Traefik.
 set_coordinator_relay_env() {
   COORD_EXTRA_ENV=(
+    "COORDINATOR_WEB_ORIGINS=$APP_URL"
     "COORDINATOR_STUN_URLS=stun:127.0.0.1:$TURN_PORT"
     "COORDINATOR_RELAYS=turn:127.0.0.1:$TURN_PORT?transport=udp,turn:127.0.0.1:$TURN_PORT?transport=tcp,turns:turn.localhost:$HTTPS_PORT?transport=tcp"
     "COORDINATOR_TURN_SECRET=$(<"$DATA/turn-secret")"
@@ -801,6 +808,7 @@ rtmp: no
 hls: no
 webrtc: no
 srt: no
+moq: no
 rtsp: yes
 rtspTransports: [tcp]
 rtspAddress: 127.0.0.1:$CAMERA_PORT
@@ -839,13 +847,17 @@ start_web() {
   jq -n --arg url "$COORD_PUBLIC_URL" '{coordinator_url: $url}' >"$DATA/web/config.json"
   if ! is_running web; then
     start_process web "$DATA/web" python3 -u "$HERE/static_server.py" \
-      --listen "127.0.0.1:$WEB_PORT" --root "$WEB_BUILD" --config "$DATA/web/config.json"
+      --listen "127.0.0.1:$WEB_PORT" --root "$WEB_BUILD" --config "$DATA/web/config.json" \
+      --csp "$WEB_CSP" --coordinator-origin "$COORD_PUBLIC_URL"
     wait_http "http://127.0.0.1:$WEB_PORT/config.json" 10 || die "the web app's file server did not start, see $LOGS/web.log"
   fi
   if [[ -d $WEB_BUILD ]]; then
     say "web app files from $WEB_BUILD"
   else
     say "no web app build in $WEB_BUILD yet; $APP_URL shows a placeholder until there is one"
+  fi
+  if [[ ! -f $WEB_CSP ]]; then
+    say "no $WEB_CSP; the web app's pages get a policy that allows nothing but the Coordinator"
   fi
 }
 
@@ -856,27 +868,15 @@ write_traefik_config() {
 http:
   routers:
     app:
-      rule: "Host(\`app.localhost\`)"
+      rule: "Host(\`app.reeframe.localhost\`)"
       entryPoints: [websecure]
       service: app
       tls: {}
     coordinator:
-      rule: "Host(\`coordinator.localhost\`)"
+      rule: "Host(\`coordinator.reeframe.localhost\`)"
       entryPoints: [websecure]
       service: coordinator
-      middlewares: [coordinator-cors]
       tls: {}
-  middlewares:
-    # The Coordinator sends no CORS headers, and the web app calls it from
-    # another origin. Traefik answers the preflight requests.
-    coordinator-cors:
-      headers:
-        accessControlAllowOriginList: ["$APP_URL"]
-        accessControlAllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
-        accessControlAllowHeaders: [authorization, content-type, if-match, x-setup-token]
-        accessControlExposeHeaders: [location, etag]
-        accessControlMaxAge: 600
-        addVaryHeader: true
   services:
     app:
       loadBalancer:
