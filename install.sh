@@ -21,9 +21,9 @@ set -uo pipefail
 # Pinned versions
 # ---------------------------------------------------------------------------
 INSTALLER_VERSION="0.2.0"
-REEFRAME_VERSION="0.3.0"
-BACKEND_VERSION="0.4.0"
-FRONTEND_VERSION="0.3.0"
+REEFRAME_VERSION="0.4.0"
+BACKEND_VERSION="0.4.1"
+FRONTEND_VERSION="0.4.0"
 
 BACKEND_REPO="reetmlabs/reeframe-backend"
 FRONTEND_REPO="reetmlabs/reeframe-frontend"
@@ -31,10 +31,10 @@ DOCKER_IMAGE="ghcr.io/reetmlabs/reeframe-backend:$BACKEND_VERSION"
 DOCKER_CONTAINER="reeframe"
 DOCKER_LABEL="io.reeframe.installer"
 DOCKER_DOCS="https://docs.docker.com/engine/install/"
-# --docker needs the backend image for BACKEND_VERSION on GHCR. Backend 0.4.0
-# was released without one, so until this is 1, --docker stops early and
-# points to the package install.
-DOCKER_PUBLISHED=0
+# --docker needs the backend image for BACKEND_VERSION on GHCR. Set this to
+# 0 for a backend release without one: --docker then stops early and points
+# to the package install.
+DOCKER_PUBLISHED=1
 
 BACKEND_PORT=8080
 # The backend serves HTTPS on its API port, with a self-signed certificate
@@ -1824,13 +1824,20 @@ debian12_gate() {
   is_debian12 || return 0
   log "native install refused on Debian 12: the backend package needs glibc 2.38"
   ui_error "The Reeframe backend package needs glibc 2.38 or newer. Debian 12 has glibc 2.36, so the package cannot run here."
-  ui_note "On Debian 12, run the backend in Docker instead: install.sh --docker (once its Docker image is published)."
+  if ((DOCKER_PUBLISHED)); then
+    ui_note "On Debian 12, run the backend in Docker instead: install.sh --docker"
+  else
+    ui_note "On Debian 12, run the backend in Docker instead: install.sh --docker (once its Docker image is published)."
+  fi
   ui_note "curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --docker"
   ui_note "Ubuntu 24.04 runs the package directly."
   exit 2
 }
 
 usage() {
+  local docker_note="(the backend $BACKEND_VERSION image)"
+  ((DOCKER_PUBLISHED)) || docker_note="(not available until the
+                    backend $BACKEND_VERSION image is published)"
   cat <<EOF
 Reeframe installer $INSTALLER_VERSION (Reeframe $REEFRAME_VERSION)
 
@@ -1845,8 +1852,7 @@ Supported: Ubuntu 24.04 on x86_64, and Debian 12 on x86_64 with --docker
 and data are kept.
 
 Options:
-  --docker          Run the backend in Docker (not available until the
-                    backend $BACKEND_VERSION image is published)
+  --docker          Run the backend in Docker $docker_note
   --no-desktop      Install only the backend, without the desktop app
   --uninstall       Remove the backend and the desktop app, keep data
   --purge           Also delete $DATA_DIR and $ETC_DIR (asks first)
