@@ -29,6 +29,8 @@ FRONTEND_SRC=${REEFRAME_FRONTEND_DIR:-$PARENT/ReeframeDesign/frontend-redesign}
 FRONTEND_BUILD=${REEFRAME_FRONTEND_BUILD:-$FRONTEND_SRC/build-redesign}
 RELAY_SRC=${REEFRAME_RELAY_DIR:-$PARENT/ReeframeRelay}
 WEB_BUILD=${REEFRAME_WEB_DIR:-$PARENT/ReeframeWeb/build}
+# The web app's Content Security Policy, as its container sends it.
+WEB_CSP=${REEFRAME_WEB_CSP:-$(dirname "$WEB_BUILD")/container/csp.txt}
 DATA=${REEFRAME_STACK_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/reeframe-stack}
 MIN_FREE_GB=${REEFRAME_STACK_MIN_FREE_GB:-30}
 # Added to every port below, so a second stack (with its own
@@ -845,13 +847,17 @@ start_web() {
   jq -n --arg url "$COORD_PUBLIC_URL" '{coordinator_url: $url}' >"$DATA/web/config.json"
   if ! is_running web; then
     start_process web "$DATA/web" python3 -u "$HERE/static_server.py" \
-      --listen "127.0.0.1:$WEB_PORT" --root "$WEB_BUILD" --config "$DATA/web/config.json"
+      --listen "127.0.0.1:$WEB_PORT" --root "$WEB_BUILD" --config "$DATA/web/config.json" \
+      --csp "$WEB_CSP" --coordinator-origin "$COORD_PUBLIC_URL"
     wait_http "http://127.0.0.1:$WEB_PORT/config.json" 10 || die "the web app's file server did not start, see $LOGS/web.log"
   fi
   if [[ -d $WEB_BUILD ]]; then
     say "web app files from $WEB_BUILD"
   else
     say "no web app build in $WEB_BUILD yet; $APP_URL shows a placeholder until there is one"
+  fi
+  if [[ ! -f $WEB_CSP ]]; then
+    say "no $WEB_CSP; the web app's pages get a policy that allows nothing but the Coordinator"
   fi
 }
 

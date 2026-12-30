@@ -19,18 +19,25 @@ jobs:
       - name: Local stack file server
         run: |
           work=$(mktemp -d)
-          get() { curl -sS -o "$work/body" -w '%{http_code}' --path-as-is "http://127.0.0.1:18446$1"; }
-          echo '{"coordinator_url":"https://coordinator.localhost"}' > "$work/config.json"
+          get() { curl -sS -D "$work/headers" -o "$work/body" -w '%{http_code}' --path-as-is "http://127.0.0.1:18446$1"; }
+          echo '{"coordinator_url":"https://coordinator.reeframe.localhost"}' > "$work/config.json"
+          echo "default-src 'none'; connect-src 'self' COORDINATOR_ORIGIN" > "$work/csp.txt"
           python3 local-stack/static_server.py --listen 127.0.0.1:18446 --root "$work/build" \
-            --config "$work/config.json" > "$work/server.log" 2>&1 &
+            --config "$work/config.json" --csp "$work/csp.txt" \
+            --coordinator-origin https://coordinator.reeframe.localhost > "$work/server.log" 2>&1 &
           for _ in $(seq 50); do curl -fs -o /dev/null http://127.0.0.1:18446/config.json && break; sleep 0.1; done
           test "$(get /config.json)" = 200 && grep -q '"coordinator_url"' "$work/body"
           test "$(get /)" = 200 && grep -q "There is no build" "$work/body"
+          grep -qix "content-security-policy: default-src 'none'; connect-src 'self' https://coordinator.reeframe.localhost"$'\r' "$work/headers"
+          grep -qix "cross-origin-opener-policy: same-origin"$'\r' "$work/headers"
+          grep -qix "referrer-policy: no-referrer"$'\r' "$work/headers"
           mkdir -p "$work/build/_app" && echo spa > "$work/build/200.html" && echo js > "$work/build/_app/x.js"
           echo secret > "$work/outside.txt"
           test "$(get /cameras/1)" = 200 && grep -qx spa "$work/body"
           test "$(get /_app/x.js)" = 200 && grep -qx js "$work/body"
           test "$(get /_app/missing.js)" = 404
+          test "$(get /_app/missing)" = 404
+          grep -qi "^content-security-policy: default-src 'none'" "$work/headers"
           test "$(get /../outside.txt)" = 404
           test "$(get /%2e%2e/outside.txt)" = 404
           kill %1
