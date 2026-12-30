@@ -6,6 +6,9 @@
 #   stack.sh up a              one backend + the desktop app
 #   stack.sh up b              one backend + a Coordinator + the desktop app
 #   stack.sh up c [2|3]        2 (or 3) backends + a Coordinator + the desktop app
+#   stack.sh up w              the web app: one backend with a test camera, a
+#                              Coordinator, a TURN relay and Traefik (Docker)
+#   stack.sh check-relay       setup W: check the Coordinator's ICE servers
 #   stack.sh status            what runs, URLs, ports, PIDs and logs
 #   stack.sh down              stop everything this script started
 #   stack.sh stop-backend N    stop backend N (to test a site going offline)
@@ -24,16 +27,47 @@ BACKEND_SRC=${REEFRAME_BACKEND_DIR:-$PARENT/ReeframeBackend-reeflow}
 COORDINATOR_SRC=${REEFRAME_COORDINATOR_DIR:-$PARENT/ReeframeCoordinator}
 FRONTEND_SRC=${REEFRAME_FRONTEND_DIR:-$PARENT/ReeframeDesign/frontend-redesign}
 FRONTEND_BUILD=${REEFRAME_FRONTEND_BUILD:-$FRONTEND_SRC/build-redesign}
+RELAY_SRC=${REEFRAME_RELAY_DIR:-$PARENT/ReeframeRelay}
+WEB_BUILD=${REEFRAME_WEB_DIR:-$PARENT/ReeframeWeb/build}
 DATA=${REEFRAME_STACK_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/reeframe-stack}
 MIN_FREE_GB=${REEFRAME_STACK_MIN_FREE_GB:-30}
+# Added to every port below, so a second stack (with its own
+# REEFRAME_STACK_DIR) can run next to the first.
+PORT_OFFSET=${REEFRAME_STACK_PORT_OFFSET:-0}
+[[ $PORT_OFFSET =~ ^[0-9]{1,3}$ ]] || {
+  echo "error: REEFRAME_STACK_PORT_OFFSET must be a number from 0 to 999" >&2
+  exit 1
+}
 
-BACKEND_API_PORT=8090   # backend N: API 8089+N, RTSP 8589+N, WebRTC UDP 8689+N
-BACKEND_RTSP_PORT=8590
-BACKEND_WEBRTC_PORT=8690
-COORD_PORT=8443         # Coordinator API, plain HTTP
-COORD_TLS_PORT=8444     # TLS proxy in front of it, for the backends
-COORD_QUIC_PORT=8445    # kept unused, so backends use the WebSocket channel
+BACKEND_API_PORT=$((8090 + PORT_OFFSET))      # backend N: API 8089+N, RTSP 8589+N, WebRTC UDP 8689+N
+BACKEND_RTSP_PORT=$((8590 + PORT_OFFSET))
+BACKEND_WEBRTC_PORT=$((8690 + PORT_OFFSET))
+COORD_PORT=$((8443 + PORT_OFFSET))            # Coordinator API, plain HTTP
+COORD_TLS_PORT=$((8444 + PORT_OFFSET))        # TLS proxy in front of it, for the backends
+COORD_QUIC_PORT=$((8445 + PORT_OFFSET))       # kept unused, so backends use the WebSocket channel
 COORD_API="http://127.0.0.1:$COORD_PORT"
+
+# Setup W. Traefik listens on 127.0.0.1:443 for app.localhost,
+# coordinator.localhost and turn.localhost (TURNS), with a certificate from
+# the stack's test CA. The other services stay on loopback.
+HTTPS_PORT=${REEFRAME_STACK_HTTPS_PORT:-443}
+WEB_PORT=$((8446 + PORT_OFFSET))              # static file server for the web app
+TURN_PORT=$((3478 + PORT_OFFSET))             # TURN: UDP to coturn, TCP through Traefik
+TURN_PROXY_PORT=$((8447 + PORT_OFFSET))       # coturn's PROXY protocol port, behind Traefik
+TURN_MIN_PORT=$((49400 + PORT_OFFSET * 50))   # coturn's relay ports
+TURN_MAX_PORT=$((TURN_MIN_PORT + 49))
+CAMERA_PORT=$((8448 + PORT_OFFSET))           # test camera, RTSP over TCP
+TURN_CREDENTIAL_TTL=3600
+TRAEFIK_IMAGE="traefik:v3.7.15@sha256:0f6150202bc1fed72a7bd2107460eaa510e5b8a905f3fdb5b84f2c8619c33368"
+CAMERA_IMAGE="bluenviron/mediamtx:1.23.0-ffmpeg@sha256:5eaaa67d61e2202458684c8b7da2c4f91f9536970a69db37858b3044a8b016d0"
+RELAY_IMAGE="reeframe-stack-relay:local"
+CONTAINER_PREFIX="reeframe-stack"
+if ((PORT_OFFSET)); then CONTAINER_PREFIX+="-$PORT_OFFSET"; fi
+CONTAINER_LABEL="io.reeframe.local-stack"
+HTTPS_SUFFIX=""
+if [[ $HTTPS_PORT != 443 ]]; then HTTPS_SUFFIX=":$HTTPS_PORT"; fi
+APP_URL="https://app.localhost$HTTPS_SUFFIX"
+COORD_PUBLIC_URL="https://coordinator.localhost$HTTPS_SUFFIX"
 # The backend serves HTTPS on its API port with a self-signed certificate in
 # <data_dir>/tls/ and, with no users yet, keeps a one-time setup token in
 # <data_dir>/setup-token. data_dir is the backend's own folder here. Older
@@ -125,6 +159,50 @@ stop_process() {
   say "stopped $name (pid $pid)"
 }
 
+# -- Docker containers (setup W) ----------------------------------------------
+# Traefik, the relay and the test camera run as named containers with the
+# host network, labelled with the stack's data dir. $RUN/NAME.container holds
+# the container ID, and down removes only containers whose ID is recorded
+# there and whose label matches, after saving their output to the log.
+
+container_name() { echo "$CONTAINER_PREFIX-$1"; }
+
+container_running() {
+  local id
+  id=$(cat "$RUN/$1.container" 2>/dev/null) || return 1
+  [[ $(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null) == true ]]
+}
+
+# start_container NAME DOCKER-RUN-ARGS... IMAGE [ARGS...]
+start_container() {
+  local name=$1 cname id
+  shift
+  cname=$(container_name "$name")
+  if [[ -f $RUN/$name.container ]]; then
+    stop_container "$name" >/dev/null
+  fi
+  if docker container inspect "$cname" >/dev/null 2>&1; then
+    die "a container named $cname exists that this stack did not start; remove it or set REEFRAME_STACK_PORT_OFFSET"
+  fi
+  mkdir -p "$RUN" "$LOGS"
+  printf '\n--- %s started %s\n' "$name" "$(date -Is)" >>"$LOGS/$name.log"
+  id=$(docker run -d --name "$cname" --label "$CONTAINER_LABEL=$DATA" --network host "$@") ||
+    die "cannot start the $name container"
+  echo "$id" >"$RUN/$name.container"
+}
+
+stop_container() {
+  local name=$1 id label
+  id=$(cat "$RUN/$name.container" 2>/dev/null) || return 0
+  label=$(docker inspect -f "{{index .Config.Labels \"$CONTAINER_LABEL\"}}" "$id" 2>/dev/null) || label=""
+  if [[ $label == "$DATA" ]]; then
+    docker logs "$id" >>"$LOGS/$name.log" 2>&1 || true
+    docker rm -f "$id" >/dev/null 2>&1 || true
+    say "removed container $(container_name "$name") (${id:0:12})"
+  fi
+  rm -f "$RUN/$name.container"
+}
+
 port_busy() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
@@ -201,6 +279,22 @@ ensure_tls() {
     openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
       -days 3650 -extfile server.ext -out server.pem 2>/dev/null
   ) || die "cannot create the test certificates in $TLS"
+}
+
+# A certificate for app.localhost, coordinator.localhost and turn.localhost
+# from the same CA, for Traefik in setup W.
+ensure_web_tls() {
+  ensure_tls
+  [[ -f $TLS/web.pem && -f $TLS/web.key ]] && return 0
+  (
+    umask 077
+    cd "$TLS"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+      -subj "/CN=app.localhost" -keyout web.key -out web.csr 2>/dev/null
+    printf 'subjectAltName=DNS:app.localhost,DNS:coordinator.localhost,DNS:turn.localhost\nextendedKeyUsage=serverAuth\n' >web.ext
+    openssl x509 -req -in web.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+      -days 397 -extfile web.ext -out web.pem 2>/dev/null
+  ) || die "cannot create the web certificate in $TLS"
 }
 
 # -- Building -----------------------------------------------------------------
@@ -460,6 +554,19 @@ backend_login_ok() {
 # -- Coordinator --------------------------------------------------------------
 
 COORD_TOKEN=""
+# Extra environment for the Coordinator (setup W adds the relay settings).
+COORD_EXTRA_ENV=()
+
+current_setup() {
+  local setup _
+  read -r setup _ <"$RUN/setup" 2>/dev/null || return 0
+  echo "$setup"
+}
+
+# The Coordinator address users sign in to: through Traefik in setup W.
+coord_signin_url() {
+  if [[ $(current_setup) == w ]]; then echo "$COORD_PUBLIC_URL"; else echo "$COORD_API"; fi
+}
 
 start_coordinator() {
   mkdir -p "$DATA/coordinator"
@@ -469,6 +576,7 @@ start_coordinator() {
     start_process coordinator "$DATA/coordinator" RUST_LOG=info \
       COORDINATOR_API_BIND="127.0.0.1:$COORD_PORT" \
       COORDINATOR_PUBLIC_HOSTS=localhost \
+      "${COORD_EXTRA_ENV[@]}" \
       "$(coordinator_bin)"
     wait_http "$COORD_API/status" 30 || die "the Coordinator did not start, see $LOGS/coordinator.log"
     say "coordinator runs on $COORD_API (pid $(pid_of coordinator))"
@@ -517,7 +625,7 @@ ensure_coordinator_admin() {
     jq -n --arg p "$pw" '{username: "admin", password: $p}' |
       curl -fsS -o /dev/null -X POST "$COORD_API/setup" -H 'content-type: application/json' \
         -H "x-setup-token: $token" --data-binary @- || die "POST /setup on the Coordinator failed"
-    save_password coordinator "$COORD_API" admin "$pw"
+    save_password coordinator "$(coord_signin_url)" admin "$pw"
     COORD_TOKEN=$(coord_login admin "$pw")
     [[ -n $COORD_TOKEN ]] || die "cannot log in to the Coordinator as admin"
     say "coordinator: created admin user 'admin'"
@@ -600,11 +708,307 @@ start_app() {
   say "desktop app runs (pid $(pid_of app)), settings in $home"
 }
 
+# -- Setup W: web app, relay, Traefik ------------------------------------------
+
+# The secret coturn and the Coordinator share, created once and never printed.
+ensure_turn_secret() {
+  [[ -s $DATA/turn-secret ]] && return 0
+  (umask 077 && openssl rand -hex 24 >"$DATA/turn-secret")
+}
+
+# The relay URLs the Coordinator hands out: TURN on UDP straight to coturn,
+# TURN on TCP and TURNS (SNI turn.localhost) through Traefik.
+set_coordinator_relay_env() {
+  COORD_EXTRA_ENV=(
+    "COORDINATOR_STUN_URLS=stun:127.0.0.1:$TURN_PORT"
+    "COORDINATOR_RELAYS=turn:127.0.0.1:$TURN_PORT?transport=udp,turn:127.0.0.1:$TURN_PORT?transport=tcp,turns:turn.localhost:$HTTPS_PORT?transport=tcp"
+    "COORDINATOR_TURN_SECRET=$(<"$DATA/turn-secret")"
+    "COORDINATOR_TURN_CREDENTIAL_TTL_SECS=$TURN_CREDENTIAL_TTL"
+  )
+}
+
+check_w_prerequisites() {
+  need docker python3
+  docker info >/dev/null 2>&1 || die "docker does not answer; setup W runs Traefik, the relay and the test camera in Docker"
+  [[ -f $RELAY_SRC/Dockerfile && -f $RELAY_SRC/entrypoint.sh ]] ||
+    die "no reeframe-relay checkout at $RELAY_SRC (set REEFRAME_RELAY_DIR)"
+  [[ -f $RELAY_SRC/test/turns_probe.py ]] || die "$RELAY_SRC/test/turns_probe.py is missing"
+  local port
+  for port in "$HTTPS_PORT" "$WEB_PORT" "$TURN_PORT" "$TURN_PROXY_PORT" "$CAMERA_PORT"; do
+    check_port_free "$port" "setup W"
+  done
+  local c
+  for c in traefik relay camera; do
+    [[ -f $RUN/$c.container ]] && continue
+    if docker container inspect "$(container_name "$c")" >/dev/null 2>&1; then
+      die "a container named $(container_name "$c") exists that this stack did not start; remove it or set REEFRAME_STACK_PORT_OFFSET"
+    fi
+  done
+  python3 -c 'import socket, sys; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).bind(("127.0.0.1", int(sys.argv[1])))' \
+    "$TURN_PORT" 2>/dev/null || die "UDP port $TURN_PORT is in use by another program, so the relay cannot start"
+}
+
+build_relay_image() {
+  if ((NO_BUILD)) && docker image inspect "$RELAY_IMAGE" >/dev/null 2>&1; then
+    return 0
+  fi
+  build relay-image "$RELAY_SRC" docker build -t "$RELAY_IMAGE" .
+}
+
+# coturn with reeframe-relay's turnserver.conf and entrypoint.sh, as the
+# user. turnserver has file capabilities, so NET_BIND_SERVICE stays in the
+# bounding set as in reeframe-relay's compose.yaml, or it cannot start. Relayed addresses are on loopback, so loopback peers are allowed
+# (only 127.0.0.1); every other private range stays denied.
+start_relay() {
+  ensure_turn_secret
+  start_container relay --read-only --tmpfs /tmp --cap-drop ALL --cap-add NET_BIND_SERVICE \
+    --security-opt no-new-privileges:true --user "$(id -u):$(id -g)" \
+    -v "$DATA/turn-secret:/run/turn-secret:ro" \
+    -e TURN_SECRET_FILE=/run/turn-secret \
+    -e TURN_REALM=turn.localhost \
+    -e TURN_RELAY_IPS=127.0.0.1 \
+    -e TURN_LISTENING_IPS=127.0.0.1 \
+    -e TURN_PORT="$TURN_PORT" \
+    -e TURN_PROXY_PORT="$TURN_PROXY_PORT" \
+    -e TURN_MIN_PORT="$TURN_MIN_PORT" \
+    -e TURN_MAX_PORT="$TURN_MAX_PORT" \
+    -e TURN_ALLOWED_PEER_IPS=127.0.0.1 \
+    "$RELAY_IMAGE" --allow-loopback-peers
+  for _ in $(seq 50); do
+    port_busy "$TURN_PROXY_PORT" && break
+    container_running relay || break
+    sleep 0.2
+  done
+  port_busy "$TURN_PROXY_PORT" || {
+    docker logs "$(<"$RUN/relay.container")" 2>&1 | tail -n 20 >&2
+    die "the relay did not start"
+  }
+  say "relay (coturn) runs on 127.0.0.1:$TURN_PORT/udp and $TURN_PROXY_PORT (PROXY protocol, for Traefik)"
+}
+
+# A looping test pattern: mediamtx with ffmpeg publishing H.264 to
+# rtsp://127.0.0.1:CAMERA_PORT/test. Only RTSP over TCP, on loopback.
+start_camera() {
+  mkdir -p "$DATA/camera"
+  cat >"$DATA/camera/mediamtx.yml" <<EOF
+# Written by local-stack/stack.sh on every start.
+logLevel: info
+api: no
+metrics: no
+pprof: no
+playback: no
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+rtsp: yes
+rtspTransports: [tcp]
+rtspAddress: 127.0.0.1:$CAMERA_PORT
+paths:
+  test:
+    runOnInit: >-
+      ffmpeg -hide_banner -loglevel warning -re
+      -f lavfi -i testsrc2=size=1280x720:rate=15
+      -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline
+      -pix_fmt yuv420p -g 30 -f rtsp -rtsp_transport tcp
+      rtsp://127.0.0.1:$CAMERA_PORT/test
+    runOnInitRestart: yes
+EOF
+  start_container camera --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -v "$DATA/camera/mediamtx.yml:/mediamtx.yml:ro" "$CAMERA_IMAGE"
+  local id
+  id=$(<"$RUN/camera.container")
+  publishing() { grep -q "is publishing to path 'test'" < <(docker logs "$id" 2>&1); }
+  for _ in $(seq 100); do
+    publishing && break
+    container_running camera || break
+    sleep 0.2
+  done
+  publishing || {
+    docker logs "$id" 2>&1 | tail -n 20 >&2
+    die "the test camera did not start"
+  }
+  say "test camera runs on $(camera_url)"
+}
+
+camera_url() { echo "rtsp://127.0.0.1:$CAMERA_PORT/test"; }
+
+# The web app's build (or a placeholder) and /config.json.
+start_web() {
+  mkdir -p "$DATA/web"
+  jq -n --arg url "$COORD_PUBLIC_URL" '{coordinator_url: $url}' >"$DATA/web/config.json"
+  if ! is_running web; then
+    start_process web "$DATA/web" python3 -u "$HERE/static_server.py" \
+      --listen "127.0.0.1:$WEB_PORT" --root "$WEB_BUILD" --config "$DATA/web/config.json"
+    wait_http "http://127.0.0.1:$WEB_PORT/config.json" 10 || die "the web app's file server did not start, see $LOGS/web.log"
+  fi
+  if [[ -d $WEB_BUILD ]]; then
+    say "web app files from $WEB_BUILD"
+  else
+    say "no web app build in $WEB_BUILD yet; $APP_URL shows a placeholder until there is one"
+  fi
+}
+
+write_traefik_config() {
+  mkdir -p "$DATA/traefik"
+  cat >"$DATA/traefik/dynamic.yaml" <<EOF
+# Written by local-stack/stack.sh on every start.
+http:
+  routers:
+    app:
+      rule: "Host(\`app.localhost\`)"
+      entryPoints: [websecure]
+      service: app
+      tls: {}
+    coordinator:
+      rule: "Host(\`coordinator.localhost\`)"
+      entryPoints: [websecure]
+      service: coordinator
+      middlewares: [coordinator-cors]
+      tls: {}
+  middlewares:
+    # The Coordinator sends no CORS headers, and the web app calls it from
+    # another origin. Traefik answers the preflight requests.
+    coordinator-cors:
+      headers:
+        accessControlAllowOriginList: ["$APP_URL"]
+        accessControlAllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        accessControlAllowHeaders: [authorization, content-type, if-match, x-setup-token]
+        accessControlExposeHeaders: [location, etag]
+        accessControlMaxAge: 600
+        addVaryHeader: true
+  services:
+    app:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:$WEB_PORT"
+    coordinator:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:$COORD_PORT"
+
+# The relay, as in reeframe-relay's examples/traefik: TURNS ends TLS here,
+# TURN over TCP has its own entrypoint, and both go to coturn's proxy port
+# with PROXY protocol v2.
+tcp:
+  routers:
+    relay:
+      rule: "HostSNI(\`turn.localhost\`)"
+      entryPoints: [websecure]
+      service: relay
+      tls:
+        options: relay-tls13
+    relay-tcp:
+      rule: "HostSNI(\`*\`)"
+      entryPoints: [turn-tcp]
+      service: relay
+  serversTransports:
+    relay-pp2:
+      proxyProtocol:
+        version: 2
+  services:
+    relay:
+      loadBalancer:
+        serversTransport: relay-pp2
+        servers:
+          - address: "127.0.0.1:$TURN_PROXY_PORT"
+
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /certs/web.pem
+        keyFile: /certs/web.key
+  options:
+    relay-tls13:
+      minVersion: VersionTLS13
+EOF
+}
+
+start_traefik() {
+  ensure_web_tls
+  write_traefik_config
+  # Root in the container for port 443; DAC_READ_SEARCH so it can read the
+  # certificate files, which are the user's and mode 600.
+  start_container traefik --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
+    --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
+    -v "$DATA/traefik/dynamic.yaml:/etc/traefik/dynamic.yaml:ro" \
+    -v "$TLS/web.pem:/certs/web.pem:ro" -v "$TLS/web.key:/certs/web.key:ro" \
+    "$TRAEFIK_IMAGE" \
+    "--entryPoints.websecure.address=127.0.0.1:$HTTPS_PORT" \
+    "--entryPoints.turn-tcp.address=127.0.0.1:$TURN_PORT/tcp" \
+    --providers.file.filename=/etc/traefik/dynamic.yaml \
+    --log.level=INFO --accesslog=true \
+    --global.checkNewVersion=false --global.sendAnonymousUsage=false
+  for _ in $(seq 75); do
+    curl -fsS -o /dev/null -m 2 --cacert "$TLS/ca.pem" "$COORD_PUBLIC_URL/status" 2>/dev/null && break
+    container_running traefik || break
+    sleep 0.2
+  done
+  curl -fsS -o /dev/null -m 2 --cacert "$TLS/ca.pem" "$COORD_PUBLIC_URL/status" || {
+    docker logs "$(<"$RUN/traefik.container")" 2>&1 | tail -n 20 >&2
+    die "Traefik does not reach the Coordinator at $COORD_PUBLIC_URL"
+  }
+  say "traefik serves $APP_URL, $COORD_PUBLIC_URL, turns:turn.localhost:$HTTPS_PORT and TURN on TCP $TURN_PORT"
+}
+
+# A viewer on the Coordinator, for tests of what a viewer may not do.
+ensure_test_viewer() {
+  [[ -n $(get_password coordinator viewer) ]] && return 0
+  cmd_add_user viewer viewer
+}
+
+# Adds the test camera to backend 1 once, with a site token for the admin,
+# and records its ID in $RUN/camera-id: a WebRTC client asks for it with
+# live.start on the session's ctl DataChannel.
+ensure_test_camera() {
+  local be_id token url id
+  be_id=$(<"$(backend_dir 1)/site_id")
+  token=$(coord POST "/me/sites/$be_id/token" | jq -r '.access_token // empty') ||
+    die "cannot get a site token for site 1"
+  url=$(backend_url 1)
+  find_camera() {
+    bcurl 1 -fsS "$url/cameras" -H "authorization: Bearer $token" |
+      jq -r --arg u "$(camera_url)" '(if type == "array" then . else (.items // .cameras // []) end) | map(select(.rtsp_url == $u)) | .[0].id // empty'
+  }
+  id=$(find_camera) || die "listing the cameras of backend-1 failed"
+  if [[ -z $id ]]; then
+    jq -n --arg u "$(camera_url)" '{name: "Test pattern", rtsp_url: $u}' |
+      bcurl 1 -fsS -o /dev/null -X POST "$url/cameras" -H "authorization: Bearer $token" \
+        -H 'content-type: application/json' --data-binary @- || die "adding the test camera to backend-1 failed"
+    id=$(find_camera)
+    say "added the test camera to backend-1"
+  fi
+  [[ -n $id ]] || die "the test camera is not listed on backend-1"
+  echo "$id" >"$RUN/camera-id"
+}
+
+# Signs in to the Coordinator through Traefik, fetches the ICE servers of
+# site 1 and checks every URL with a STUN Binding or a TURN Allocate.
+cmd_check_relay() {
+  [[ $(current_setup) == w ]] || die "check-relay is for setup W; run stack.sh up w first"
+  local token be_id out
+  be_id=$(<"$(backend_dir 1)/site_id")
+  token=$(jq -n --arg p "$(get_password coordinator admin)" '{username: "admin", password: $p}' |
+    curl -fsS --cacert "$TLS/ca.pem" -X POST "$COORD_PUBLIC_URL/login" \
+      -H 'content-type: application/json' --data-binary @- | jq -r '.access_token // empty') ||
+    die "cannot sign in to $COORD_PUBLIC_URL as admin"
+  [[ -n $token ]] || die "cannot sign in to $COORD_PUBLIC_URL as admin"
+  out="$RUN/ice-servers.json"
+  (umask 077 && curl -fsS --cacert "$TLS/ca.pem" "$COORD_PUBLIC_URL/me/sites/$be_id/ice-servers" \
+    -H "authorization: Bearer $token" >"$out") || die "GET /me/sites/$be_id/ice-servers failed"
+  say "ICE servers for site 1 (credentials valid until $(date -d "@$(jq -r .expires_at "$out")" 2>/dev/null || jq -r .expires_at "$out")):"
+  jq -r '.ice_servers[] | .urls | if type == "array" then .[] else . end | "  " + .' "$out"
+  python3 -I "$HERE/turn_probe.py" --relay-dir "$RELAY_SRC" --cafile "$TLS/ca.pem" \
+    --expect-relay-ip 127.0.0.1 "$out" || die "the relay check failed"
+  say "every ICE server works with the Coordinator's credentials"
+}
+
 # -- Commands -----------------------------------------------------------------
 
 backend_count() {
   case $1 in
-    a | b) echo 1 ;;
+    a | b | w) echo 1 ;;
     c) echo "${2:-2}" ;;
   esac
 }
@@ -614,13 +1018,14 @@ cmd_up() {
   shift || true
   case $setup in
     a | b) ;;
+    w) NO_APP=1 ;;
     c)
       if [[ ${1:-} == 2 || ${1:-} == 3 ]]; then
         count=$1
         shift
       fi
       ;;
-    *) die "usage: stack.sh up a|b|c [2|3] [--no-build] [--no-app]" ;;
+    *) die "usage: stack.sh up a|b|c [2|3]|w [--no-build] [--no-app]" ;;
   esac
   local arg
   for arg in "$@"; do
@@ -642,10 +1047,12 @@ cmd_up() {
   step "Checking disk space"
   check_disk "$DATA" "$BACKEND_SRC" "$COORDINATOR_SRC" "$FRONTEND_SRC"
   say "at least $MIN_FREE_GB GB free"
+  if [[ $setup == w ]]; then check_w_prerequisites; fi
 
   step "Building"
   build_backend
   if [[ $setup != a ]]; then build_coordinator; fi
+  if [[ $setup == w ]]; then build_relay_image; fi
   if ((!NO_APP)); then build_app; fi
 
   echo "$setup $count" >"$RUN/setup"
@@ -658,9 +1065,22 @@ cmd_up() {
     ensure_backend_admin 1
     sync_backend_settings 1
   else
+    if [[ $setup == w ]]; then
+      ensure_turn_secret
+      set_coordinator_relay_env
+      step "Starting the relay, the test camera and the web app's file server"
+      start_relay
+      start_camera
+      start_web
+    fi
     step "Starting the Coordinator"
     start_coordinator
     ensure_coordinator_admin
+    if [[ $setup == w ]]; then
+      ensure_test_viewer
+      step "Starting Traefik"
+      start_traefik
+    fi
     step "Registering and enrolling the backends"
     for n in $(seq "$count"); do
       if ensure_site "$n"; then
@@ -678,6 +1098,13 @@ cmd_up() {
     for n in $(seq "$count"); do
       [[ $(<"$RUN/backend-$n.mode") == coordinator ]] && wait_site_online "$n"
     done
+    if [[ $setup == w ]]; then
+      [[ $(<"$RUN/backend-1.mode") == coordinator ]] || die "backend-1 is not enrolled with the Coordinator"
+      step "Adding the test camera"
+      ensure_test_camera
+      step "Checking the relay"
+      cmd_check_relay
+    fi
   fi
 
   if ((!NO_APP)); then
@@ -690,6 +1117,16 @@ cmd_up() {
 
 print_signin() {
   local setup=$1 count=$2 n
+  if [[ $setup == w ]]; then
+    say "Web app:           $APP_URL (reads $APP_URL/config.json)"
+    say "Coordinator:       $COORD_PUBLIC_URL"
+    say "Users:             admin and viewer, passwords in $PASSWORDS (lines 'coordinator')"
+    say "Test CA:           $TLS/ca.pem (trust it, or ignore certificate errors in tests)"
+    say "Camera:            'Test pattern' on site 1 ($(cat "$RUN/camera-id" 2>/dev/null)), from $(camera_url)"
+    say "Relay check:       $HERE/stack.sh check-relay"
+    say "Status: $HERE/stack.sh status    Stop: $HERE/stack.sh down"
+    return 0
+  fi
   say "In the desktop app:"
   if [[ $setup == a ]]; then
     say "  Add a site:      $(backend_url 1)"
@@ -721,6 +1158,9 @@ any_running() {
     [[ -e $f ]] || continue
     is_running "$(basename "$f" .pid)" && return 0
   done
+  for f in "$RUN"/*.container; do
+    [[ -e $f ]] && return 0
+  done
   return 1
 }
 
@@ -731,11 +1171,15 @@ cmd_down() {
   }
   local name f
   # The app first, the Coordinator last, so the backends log a clean stop.
-  for name in app backend-3 backend-2 backend-1 coordinator-tls coordinator; do
+  for name in app traefik web backend-3 backend-2 backend-1 coordinator-tls coordinator relay camera; do
     [[ -e $RUN/$name.pid ]] && stop_process "$name"
+    [[ -e $RUN/$name.container ]] && stop_container "$name"
   done
   for f in "$RUN"/*.pid; do
     [[ -e $f ]] && stop_process "$(basename "$f" .pid)"
+  done
+  for f in "$RUN"/*.container; do
+    [[ -e $f ]] && stop_container "$(basename "$f" .container)"
   done
   return 0
 }
@@ -745,6 +1189,7 @@ describe_setup() {
     a) echo "one backend + the desktop app" ;;
     b) echo "one backend + Coordinator + the desktop app" ;;
     c) echo "$2 backends + Coordinator + the desktop app" ;;
+    w) echo "web app: backend with a test camera + Coordinator + relay + Traefik" ;;
   esac
 }
 
@@ -758,6 +1203,11 @@ cmd_status() {
   say "Setup:     $setup ($(describe_setup "$setup" "$count"))"
   say "Data dir:  $DATA"
   say "Passwords: $PASSWORDS"
+  if [[ $setup == w ]]; then
+    say "Web app:   $APP_URL ($( [[ -d $WEB_BUILD ]] && echo "files from $WEB_BUILD" || echo "placeholder, no build in $WEB_BUILD"))"
+    say "Coordinator: $COORD_PUBLIC_URL    Test CA: $TLS/ca.pem"
+    say "Camera ID: $(cat "$RUN/camera-id" 2>/dev/null || echo "?")"
+  fi
   say ""
   printf '%-16s %-9s %-8s %-34s %s\n' NAME STATE PID ADDRESS LOG
   local n state pid addr
@@ -774,6 +1224,14 @@ cmd_status() {
   if [[ $setup != a ]]; then
     row coordinator "$COORD_API"
     row coordinator-tls "$COORD_TLS_URL"
+  fi
+  if [[ $setup == w ]]; then
+    row web "http://127.0.0.1:$WEB_PORT"
+    local c
+    for c in traefik relay camera; do
+      if container_running "$c"; then state=running; else state=stopped; fi
+      printf '%-16s %-9s %-8s %-34s %s\n' "$c" "$state" docker "$(container_name "$c")" "$LOGS/$c.log (on down; now: docker logs)"
+    done
   fi
   for n in $(seq "$count"); do
     addr="$(backend_url "$n") rtsp :$((BACKEND_RTSP_PORT + n - 1))"
@@ -847,7 +1305,7 @@ cmd_add_user() {
     role_id=$(coord GET /roles | jq -r --arg r "$cap" '.[] | select(.name == $r) | .id')
     coord POST /grants "$(jq -n --arg u "$id" --arg r "$role_id" '{user_id: $u, role_id: $r}')" >/dev/null ||
       die "granting $cap to $user failed"
-    save_password coordinator "$COORD_API" "$user" "$pw"
+    save_password coordinator "$(coord_signin_url)" "$user" "$pw"
     say "created $user on the Coordinator with $cap on every site; password in $PASSWORDS"
   fi
 }
@@ -877,8 +1335,9 @@ main() {
     stop-backend) cmd_stop_backend "$@" ;;
     start-backend) cmd_start_backend "$@" ;;
     add-user) cmd_add_user "$@" ;;
+    check-relay) cmd_check_relay ;;
     reset) cmd_reset ;;
-    help | -h | --help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+    help | -h | --help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command $cmd (try stack.sh help)" ;;
   esac
 }
