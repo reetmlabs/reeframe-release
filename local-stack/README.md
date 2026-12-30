@@ -46,7 +46,7 @@ Everything lives in `~/.local/share/reeframe-stack` (set
 | `passwords` | Every sign-in the script created: name, URL, user, password. Mode 600. `status` prints the path, never a password. |
 | `backend-N/` | `reeframe.toml`, `env` (the backend's `VMS_ENCRYPTION_KEY` and `VMS_AUTH__JWT_SECRET`, mode 600, created once), database, `recordings/`, the API certificate in `tls/`, the setup token until the admin exists, and after enrollment `site_identity.json` |
 | `coordinator/` | The Coordinator's database and its two key files (mode 600, created by the Coordinator) |
-| `tls/` | A test CA and a certificate for `localhost`, used by the TLS proxy in front of the Coordinator; in setup W also `web.pem` for `app.localhost`, `coordinator.localhost` and `turn.localhost` |
+| `tls/` | A test CA and a certificate for `localhost`, used by the TLS proxy in front of the Coordinator; in setup W also `web.pem` for `app.reeframe.localhost`, `coordinator.reeframe.localhost` and `turn.localhost` |
 | `turn-secret` | Setup W: the secret the relay and the Coordinator share (mode 600, created once, never printed) |
 | `web/config.json` | Setup W: the web app's `/config.json` |
 | `traefik/`, `camera/` | Setup W: Traefik's routes and the test camera's config, written on every `up w` |
@@ -65,8 +65,9 @@ use others:
 | `REEFRAME_FRONTEND_BUILD` | `build-redesign` inside the app checkout |
 | `REEFRAME_RELAY_DIR` | `../ReeframeRelay` (setup W builds the relay image from it) |
 | `REEFRAME_WEB_DIR` | `../ReeframeWeb/build`, the web app's static build (setup W) |
+| `REEFRAME_WEB_CSP` | `container/csp.txt` next to the web app's build, the Content Security Policy its container sends (setup W) |
 | `REEFRAME_STACK_PORT_OFFSET` | `0`: added to every port (the relay's port range moves by 50 per step), to run a second stack with its own `REEFRAME_STACK_DIR` next to the first. Container names get the offset as a suffix. |
-| `REEFRAME_STACK_HTTPS_PORT` | `443`: Traefik's port in setup W. Another port shows up in every URL, for example `https://app.localhost:8443`. |
+| `REEFRAME_STACK_HTTPS_PORT` | `443`: Traefik's port in setup W. Another port shows up in every URL, for example `https://app.reeframe.localhost:8443`. |
 | `QT_PREFIX` | Qt to configure the app with, when its build dir is not configured yet |
 | `REEFRAME_STACK_MIN_FREE_GB` | `30`: `up` stops when a disk it uses has less free space |
 
@@ -82,7 +83,7 @@ with `cmake --build build-redesign --target reeframe-fe`.
 | backend 1, 2, 3 | API `https://127.0.0.1:8090`, `8091`, `8092`; RTSP restream 8590, 8591, 8592; WebRTC UDP 8690, 8691, 8692 |
 | Coordinator | API `http://127.0.0.1:8443` (plain HTTP) |
 | TLS proxy | `https://localhost:8444`, in front of the Coordinator |
-| Traefik (W) | `127.0.0.1:443` for `app.localhost`, `coordinator.localhost` and TURNS on `turn.localhost`; TURN over TCP on 3478 |
+| Traefik (W) | `127.0.0.1:443` for `app.reeframe.localhost`, `coordinator.reeframe.localhost` and TURNS on `turn.localhost`; TURN over TCP on 3478 |
 | relay (W) | TURN on UDP 3478, PROXY protocol port 8447 for Traefik, relay ports 49400 to 49449 |
 | web app files (W) | `http://127.0.0.1:8446`, behind Traefik |
 | test camera (W) | `rtsp://127.0.0.1:8448/test`, RTSP over TCP |
@@ -233,15 +234,38 @@ Traefik routes:
 
 | URL | Goes to |
 | --- | --- |
-| `https://app.localhost` | the web app's files. `/config.json` is `{"coordinator_url":"https://coordinator.localhost"}` from `web/config.json`, never written into the web app's build. Paths that are not files get the build's `200.html` or `index.html`, so client side routes load. Without a build every page is a placeholder that says where the build is expected. |
-| `https://coordinator.localhost` | the Coordinator. The Coordinator sends no CORS headers, so Traefik adds them for the origin `https://app.localhost` (and answers preflight requests), exposing `Location` for WHEP. |
+| `https://app.reeframe.localhost` | the web app's files. `/config.json` is `{"coordinator_url":"https://coordinator.reeframe.localhost"}` from `web/config.json`, never written into the web app's build. Paths that are not files get the build's `200.html` or `index.html`, so client side routes load; a missing file under `/_app/` or `/fonts/` is a 404. Without a build every page is a placeholder that says where the build is expected. Every answer has the headers of the web app's container (below). |
+| `https://coordinator.reeframe.localhost` | the Coordinator, which has `COORDINATOR_WEB_ORIGINS=https://app.reeframe.localhost` and answers the web app's CORS requests itself. That needs a Coordinator with `COORDINATOR_WEB_ORIGINS` (reeframe-coordinator #50 or later); an older one gives the web app no CORS headers. |
 | `turns:turn.localhost:443` | coturn's PROXY protocol port (TLS 1.3 only), as in reeframe-relay's `examples/traefik` |
 | TCP 3478 | coturn's PROXY protocol port, for `turn:` over TCP |
+
+The web app and the Coordinator share the site `reeframe.localhost`. Browsers
+treat every `name.localhost` as a site of its own, so with `app.localhost` and
+`coordinator.localhost` they would not send the Coordinator's `SameSite=Strict`
+refresh cookie with the web app's requests, and sign-in would not survive a
+reload.
 
 `*.localhost` names resolve to the loopback address in browsers, in curl and
 through glibc on most Linux systems, so no hosts file entries are needed.
 Browsers do not trust the stack's CA: import `tls/ca.pem` into the browser
-profile, or ignore certificate errors in tests (see below).
+profile, or ignore certificate errors in tests (see below). A data dir from
+before these names gets a new `tls/web.pem` at the next `up w`.
+
+The web app's files come with the headers of its container
+(reeframe-web `container/nginx.conf`), so its security policy tests run
+against setup W too:
+
+| Header | Value |
+| --- | --- |
+| `Content-Security-Policy` | the web app's `container/csp.txt` (`REEFRAME_WEB_CSP`) with `COORDINATOR_ORIGIN` replaced by `https://coordinator.reeframe.localhost`. Without that file: `default-src 'none'; connect-src 'self' <Coordinator>; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `no-referrer` |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=(), payment=(), usb=()` |
+| `Cross-Origin-Opener-Policy` | `same-origin` |
+| `Cache-Control` | `no-store`, unlike the container, so a new build shows up on reload |
+
+The file server reads the policy when it starts; after changing `csp.txt`,
+run `stack.sh down` and `up w` again.
 
 The Coordinator gets these relay settings:
 
@@ -259,7 +283,7 @@ starts coturn with `--allow-loopback-peers` and allows only the peer
 range stays denied. Never use that in production.
 
 At the end of `up w`, and whenever you run `stack.sh check-relay`, the script
-signs in as `admin` through `https://coordinator.localhost`, fetches
+signs in as `admin` through `https://coordinator.reeframe.localhost`, fetches
 `GET /me/sites/{be_id}/ice-servers` for site 1, and tries every URL with the
 credentials it got: a STUN Binding for `stun:`, and a TURN Allocate for each
 `turn:` and `turns:` URL (TLS checked against the test CA). It uses the STUN
@@ -268,8 +292,8 @@ fails when an allocation fails or the relayed address is not 127.0.0.1.
 
 Checks:
 
-- [ ] `https://app.localhost` loads the web app (or the placeholder) and
-      `/config.json` names `https://coordinator.localhost`.
+- [ ] `https://app.reeframe.localhost` loads the web app (or the placeholder) and
+      `/config.json` names `https://coordinator.reeframe.localhost`.
 - [ ] Sign in as `admin` and as `viewer`; `Site 1` is listed and online.
 - [ ] Live view of `Test pattern` plays, with every relay transport.
 - [ ] `stack.sh stop-backend 1`: the site goes offline in the web app;
@@ -280,9 +304,9 @@ Checks:
 
 | Setting | Value |
 | --- | --- |
-| Base URL | `https://app.localhost` (with `REEFRAME_STACK_HTTPS_PORT`, add the port) |
+| Base URL | `https://app.reeframe.localhost` (with `REEFRAME_STACK_HTTPS_PORT`, add the port) |
 | Certificates | `ignoreHTTPSErrors: true` for pages and `fetch`. For `turns:` Chrome checks the relay's certificate itself, so also launch Chromium with `--ignore-certificate-errors-spki-list=<SPKI>` (below), or trust `tls/ca.pem` in the profile. |
-| Users | `admin` and `viewer` from the `passwords` file in the data dir, lines `coordinator https://coordinator.localhost <user> <password>`; `stack.sh add-user NAME ROLE` adds more |
+| Users | `admin` and `viewer` from the `passwords` file in the data dir, lines `coordinator https://coordinator.reeframe.localhost <user> <password>`; `stack.sh add-user NAME ROLE` adds more |
 | Camera | ID in `run/camera-id`. A WebRTC client asks for it on the session's `ctl` DataChannel: `{"id":1,"type":"live.start","v":1,"camera":"<id>","mid":"<video transceiver mid>"}` |
 
 ```sh
