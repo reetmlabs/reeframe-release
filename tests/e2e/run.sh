@@ -136,14 +136,14 @@ run_installer() { # container args...
 }
 
 install_test_tools() { # container
-  # Test camera (openh264enc, no GPL plugins) and the client that checks it.
+  # Test camera (openh264enc, no GPL plugins) and FFmpeg, which checks the restream.
   # apt-get update first: on Debian 12 the installer never runs it, since the
   # package install is refused there.
   in_c "$1" bash -c 'apt-get update -q >/tmp/test-tools.log 2>&1 &&
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
     python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-    gstreamer1.0-libav gstreamer1.0-tools jq openssl >>/tmp/test-tools.log 2>&1' &&
+    gstreamer1.0-libav ffmpeg jq openssl >>/tmp/test-tools.log 2>&1' &&
     in_c -d "$1" bash -c 'python3 /root/rtsp_test_server.py >/root/rtsp.log 2>&1' &&
     sleep 3
 }
