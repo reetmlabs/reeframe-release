@@ -187,7 +187,7 @@ package_paths_ok() {
 backend_only_ok() { # container log-suffix
   in_c "$1" bash -c '! dpkg -l reeframe-frontend 2>/dev/null | grep -q "^ii" &&
     [ ! -e /etc/reeframe/frontend-defaults.json ] && ! command -v reeframe >/dev/null' &&
-    grep -q 'add this site: http://' "$logdir/$1-install$2.log"
+    grep -q 'add this site: https://' "$logdir/$1-install$2.log"
 }
 
 fetch_old_deb() {
