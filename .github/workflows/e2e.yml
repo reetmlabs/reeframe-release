@@ -16,6 +16,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The upgrade test finds the previous installer release in the history.
+          fetch-depth: 0
       - name: Run tests/e2e/run.sh
         env:
           E2E_MIN_FREE_GB: "10"
