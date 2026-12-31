@@ -124,9 +124,11 @@ jobs:
             fi
           done
 
-      - name: --docker waits for the backend image to be published
+      - name: --docker refuses while DOCKER_PUBLISHED is 0
         run: |
-          if bash install.sh --plain --docker > gate.log 2>&1; then
+          sed 's/^DOCKER_PUBLISHED=1$/DOCKER_PUBLISHED=0/' install.sh > gated.sh
+          grep -qx "DOCKER_PUBLISHED=0" gated.sh
+          if bash gated.sh --plain --docker > gate.log 2>&1; then
             echo "Expected a refusal"
             exit 1
           fi

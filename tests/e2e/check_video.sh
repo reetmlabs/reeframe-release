@@ -4,7 +4,7 @@
 # frames arrive.
 #
 # Usage: check_video.sh <admin user> <admin password>
-# Needs: curl, jq, gstreamer1.0-tools, and rtsp_test_server.py running.
+# Needs: curl, jq, ffmpeg, and rtsp_test_server.py running.
 set -euo pipefail
 
 user=$1
@@ -55,19 +55,29 @@ done
 [[ $state == '{"live":true,"recording":true}' ]] || fail "camera state $state"
 echo "ok: camera live and recording"
 
-# Decode frames from the restream. The Ubuntu package ships its own gst-libav,
-# so use the same plugin path as the service.
-export GST_PLUGIN_PATH=/usr/lib/reeframe/gstreamer-1.0
+# Decode 45 frames from the restream with FFmpeg. Backends from 0.4.0 on ask
+# restream viewers for the site's restream credentials, which the URL never
+# carries (a 404 means none are needed). 0.4.1 refuses Digest logins without
+# qop, which GStreamer's rtspsrc sends; FFmpeg answers with qop=auth. FFmpeg
+# does not check the rtsps certificate by default, which is fine on this
+# local connection.
 url=${restream/:\/\/*:8554/://127.0.0.1:8554}
-# fakesink stops the pipeline (EOS) after 45 decoded frames; without
-# video it never gets there and the timeout ends it.
-# rtsps uses the same self-signed certificate, so skip its validation here.
-tls=()
-[[ $url == rtsps://* ]] && tls=(tls-validation-flags=0)
-out=$(timeout 30 gst-launch-1.0 rtspsrc location="$url" protocols=tcp "${tls[@]}" \
-  ! rtph264depay ! h264parse ! avdec_h264 ! fakesink num-buffers=45 2>&1) ||
-  fail "no frames decoded from $url: $(tail -n 3 <<<"$out")"
-grep -q 'Got EOS' <<<"$out" || fail "restream ended early: $(tail -n 3 <<<"$out")"
+creds=$(curl -sS -w '\n%{http_code}' "$api/restream/credentials" "${auth[@]}")
+case ${creds##*$'\n'} in
+  200)
+    creds=${creds%$'\n'*}
+    userinfo=$(jq -r '"\(.username | @uri):\(.password | @uri)@"' <<<"$creds")
+    url=${url/:\/\//://$userinfo}
+    echo "ok: restream credentials"
+    ;;
+  404) ;;
+  *) fail "restream credentials: HTTP ${creds##*$'\n'}" ;;
+esac
+shown=${url/:\/\/*@/://<credentials>@}
+out=$(timeout 30 ffmpeg -nostdin -hide_banner -loglevel error -stats -rtsp_transport tcp \
+  -i "$url" -frames:v 45 -f null - 2>&1 | tr '\r' '\n') ||
+  fail "no frames decoded from $shown: $(tail -n 3 <<<"$out")"
+grep -Eq 'frame= *45 ' <<<"$out" || fail "restream ended early from $shown: $(tail -n 3 <<<"$out")"
 echo "ok: decoded 45 frames from the restream"
 
 recordings=0
