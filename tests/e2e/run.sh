@@ -16,7 +16,8 @@
 # With --docker-image it also tests --docker in both containers. It sets
 # REEFRAME_TEST_ALLOW_DOCKER=1, so --docker is tested even while the pinned
 # image is not published (DOCKER_PUBLISHED=0). The upgrade from the previous
-# installer release is tested there too.
+# installer release is tested there too, and so is the container log limit,
+# including a re-run over a container created without it.
 #
 # The previous installer release is install.sh from the newest commit whose
 # REEFRAME_VERSION differs from the current one, so this needs the git
@@ -68,7 +69,7 @@ while (($#)); do
     --packages) packages=$(cd "$2" && pwd); shift ;;
     --docker-image) docker_image=$2; shift ;;
     --keep) keep=1 ;;
-    -h | --help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -143,7 +144,24 @@ run_installer() { # container args...
   [[ -n $packages ]] && env+=(-e REEFRAME_PACKAGES_DIR=/pkgs)
   [[ -n $docker_image ]] && env+=(-e REEFRAME_DOCKER_IMAGE="$docker_image" -e REEFRAME_TEST_ALLOW_DOCKER=1)
   docker exec -u tester -w /home/tester "${env[@]}" -e REEFRAME_CONFIRM_PURGE=yes \
-    "$c" bash install.sh --plain "$@" >"$(install_log "$c" "$@")" 2>&1
+    "$c" bash "${installer:-install.sh}" --plain "$@" >"$(install_log "$c" "$@")" 2>&1
+}
+
+# The container the installer creates keeps at most 5 log files of 10 MB
+# (Docker's local log driver).
+log_limit_ok() {
+  [[ $(in_c "$1" docker inspect -f '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' reeframe 2>/dev/null) == "local 10m 5" ]]
+}
+
+# Recreate the container as an installer from before the log options would:
+# the same installer with them taken out, which sees the mismatch and
+# replaces the container.
+recreate_without_log_limit() {
+  sed 's/ "\${DOCKER_LOG_OPTS\[@\]}"//' "$repo/install.sh" >"$logdir/install-nolog.sh" &&
+    ! grep -q 'DOCKER_LOG_OPTS\[@\]' "$logdir/install-nolog.sh" &&
+    docker cp "$logdir/install-nolog.sh" "$1:/home/tester/install-nolog.sh" &&
+    installer=install-nolog.sh run_installer "$1" --docker &&
+    [[ $(in_c "$1" docker inspect -f '{{.HostConfig.LogConfig.Config}}' reeframe) != *max-size* ]]
 }
 
 install_test_tools() { # container
@@ -415,11 +433,19 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
     check "$name: --docker install" run_installer "$c" --docker
     check "$name: --docker container on host network" \
       in_c "$c" bash -c '[ "$(docker inspect -f "{{.HostConfig.NetworkMode}}" reeframe)" = host ]'
+    check "$name: --docker container log limit" log_limit_ok "$c"
     check "$name: --docker fingerprint matches the served certificate" fingerprint_ok "$c" --docker
     check "$name: --docker video" in_c "$c" bash /root/check_video.sh "$user" "$password"
     before=$(env_hash "$c")
     check "$name: --docker re-run" run_installer "$c" --docker
     check "$name: --docker secrets unchanged" test "$before" = "$(env_hash "$c")"
+    check "$name: --docker log limit after re-run" log_limit_ok "$c"
+    # A container from before the log limit gets it on the next run.
+    check "$name: --docker container without a log limit" recreate_without_log_limit "$c"
+    check "$name: --docker re-run adds the log limit" run_installer "$c" --docker
+    check "$name: --docker log limit after that re-run" log_limit_ok "$c"
+    check "$name: --docker secrets unchanged after the log limit re-run" test "$before" = "$(env_hash "$c")"
+    check "$name: --docker video after the log limit re-run" in_c "$c" bash /root/check_video.sh "$user" "$password"
     check "$name: --docker uninstall" run_installer "$c" --uninstall
     check "$name: --docker container removed" \
       in_c "$c" bash -c '! docker inspect reeframe >/dev/null 2>&1'
@@ -429,6 +455,7 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
     check "$name: --docker --no-desktop install" run_installer "$c" --docker --no-desktop
     check "$name: --docker --no-desktop has no desktop app and shows the LAN address" \
       backend_only_ok "$c" --docker--no-desktop
+    check "$name: --docker --no-desktop log limit" log_limit_ok "$c"
     check "$name: --docker --no-desktop video" in_c "$c" bash /root/check_video.sh "$user" "$password"
     check "$name: --docker --no-desktop purge" run_installer "$c" --purge
     check "$name: --docker --no-desktop nothing left" gone "$c"
@@ -444,6 +471,7 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
       check "$name: --docker upgrade Reeframe $prev_version to $(pin REEFRAME_VERSION)" run_installer "$c" --docker
       check "$name: --docker upgrade runs $docker_image" container_image_is "$c" "$docker_image"
       check "$name: --docker upgrade kept the secrets" test "$before" = "$(env_hash "$c")"
+      check "$name: --docker upgrade log limit" log_limit_ok "$c"
       check "$name: --docker upgrade, admin logs in" admin_login "$c"
       check "$name: --docker upgrade, video" in_c "$c" bash /root/check_video.sh "$user" "$password"
       check "$name: --docker purge after the installer upgrade test" run_installer "$c" --purge
