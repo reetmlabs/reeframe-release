@@ -7,14 +7,20 @@
 # On Ubuntu it checks: the service is active, login works, a test camera's
 # video arrives through the API and the RTSP restream, the desktop app and its
 # libraries resolve, a re-run keeps the secrets, then --uninstall and --purge,
-# an upgrade from the published backend 0.2.0 .deb, and --no-desktop.
+# an upgrade from the published backend 0.2.0 .deb, an upgrade from the
+# previous installer release, and --no-desktop.
 #
 # The backend package needs glibc 2.38, so on Debian 12 (glibc 2.36) it checks
 # that the package install is refused and points to --docker.
 #
 # With --docker-image it also tests --docker in both containers. It sets
 # REEFRAME_TEST_ALLOW_DOCKER=1, so --docker is tested even while the pinned
-# image is not published (DOCKER_PUBLISHED=0).
+# image is not published (DOCKER_PUBLISHED=0). The upgrade from the previous
+# installer release is tested there too.
+#
+# The previous installer release is install.sh from the newest commit whose
+# REEFRAME_VERSION differs from the current one, so this needs the git
+# history. It installs the backend and app it pins, from GitHub.
 #
 # Usage:
 #   tests/e2e/run.sh [--packages DIR] [--docker-image IMAGE] [--keep]
@@ -52,12 +58,17 @@ old_sha256="01dd2951aef8f2e8552a5a9c619a317b9ed2827cbab5abc40946c7a9a4cccc52"
 old_user="olduser"
 old_password="old-pass-$RANDOM-$RANDOM"
 
+pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" "${2:-$repo/install.sh}"; }
+backend_version=$(pin BACKEND_VERSION)
+prev_installer=""
+prev_version=""
+
 while (($#)); do
   case $1 in
     --packages) packages=$(cd "$2" && pwd); shift ;;
     --docker-image) docker_image=$2; shift ;;
     --keep) keep=1 ;;
-    -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -235,6 +246,52 @@ unit_from_usr_lib() {
     [ "$(readlink -f /etc/systemd/system/multi-user.target.wants/reeframe.service)" = "$unit" ]'
 }
 
+# The previous installer release: install.sh from the newest commit whose
+# REEFRAME_VERSION differs from the current one.
+find_previous_installer() {
+  local current ref v
+  current=$(pin REEFRAME_VERSION)
+  for ref in $(git -C "$repo" log --format=%H -- install.sh 2>/dev/null); do
+    git -C "$repo" show "$ref:install.sh" >"$logdir/install-previous.sh" 2>/dev/null || continue
+    v=$(pin REEFRAME_VERSION "$logdir/install-previous.sh")
+    if [[ -n $v && $v != "$current" ]]; then
+      prev_installer="$logdir/install-previous.sh"
+      prev_version=$v
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Runs the previous installer with its own pins: no package folder and no
+# image override.
+run_previous_installer() { # container args...
+  local c=$1
+  shift
+  docker cp "$prev_installer" "$c:/home/tester/install-previous.sh" &&
+    docker exec -u tester -w /home/tester \
+      -e REEFRAME_ADMIN_USER="$user" -e REEFRAME_ADMIN_PASSWORD="$password" \
+      -e REEFRAME_TEST_ALLOW_DOCKER=1 \
+      "$c" bash install-previous.sh --plain "$@" \
+      >"$logdir/$c-install-previous$(printf '%s' "$@" | tr -c '[:lower:]' '-').log" 2>&1
+}
+
+backend_package_is() { # container version
+  [[ $(in_c "$1" dpkg-query -W -f='${Version}' reeframe-backend 2>/dev/null) == "$2" ]]
+}
+
+container_image_is() { # container image
+  [[ $(in_c "$1" docker inspect -f '{{.Config.Image}}' reeframe 2>/dev/null) == "$2" ]]
+}
+
+admin_login() {
+  in_c -e U="$user" -e P="$password" "$1" bash -c '
+    for s in https http; do curl -fsSk -o /dev/null "$s://localhost:8080/health" && break; done
+    [ "$(curl -sk -o /dev/null -w "%{http_code}" -X POST "$s://localhost:8080/auth/login" \
+      -H "content-type: application/json" \
+      -d "{\"username\":\"$U\",\"password\":\"$P\"}")" = 200 ]'
+}
+
 env_hash() { in_c "$1" sha256sum /etc/reeframe/env | cut -d' ' -f1; }
 
 install_log() { # container args...
@@ -260,6 +317,11 @@ logdir=$(mktemp -d "${TMPDIR:-/tmp}/rfr-e2e-logs.XXXXXX")
 echo "Logs: $logdir"
 
 check "download and verify backend $old_deb" fetch_old_deb
+if find_previous_installer; then
+  record PASS "previous installer release: Reeframe $prev_version (backend $(pin BACKEND_VERSION "$prev_installer"))"
+else
+  record SKIP "no previous installer release in the git history"
+fi
 check "build test images" build_image ubuntu:24.04 rfr-e2e/ubuntu2404
 check "build test images (debian)" build_image debian:12 rfr-e2e/debian12
 
@@ -310,6 +372,24 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
     check "$name: purge after the upgrade test" run_installer "$c" --purge
     check "$name: nothing left after the upgrade test" gone "$c"
 
+    # Upgrade from the previous installer release.
+    if [[ -n $prev_installer ]]; then
+      prev_backend=$(pin BACKEND_VERSION "$prev_installer")
+      check "$name: install with the Reeframe $prev_version installer" run_previous_installer "$c"
+      check "$name: Reeframe $prev_version installed backend $prev_backend" backend_package_is "$c" "$prev_backend"
+      check "$name: Reeframe $prev_version video" in_c "$c" bash /root/check_video.sh "$user" "$password"
+      before=$(env_hash "$c")
+      check "$name: upgrade Reeframe $prev_version to $(pin REEFRAME_VERSION)" run_installer "$c"
+      check "$name: upgrade installed backend $backend_version" backend_package_is "$c" "$backend_version"
+      check "$name: upgrade kept the secrets" test "$before" = "$(env_hash "$c")"
+      check "$name: upgrade, admin logs in" admin_login "$c"
+      check "$name: upgrade, service active" in_c "$c" systemctl is-active --quiet reeframe.service
+      check "$name: upgrade, desktop app and libraries" frontend_ok "$c"
+      check "$name: upgrade, video" in_c "$c" bash /root/check_video.sh "$user" "$password"
+      check "$name: purge after the installer upgrade test" run_installer "$c" --purge
+      check "$name: nothing left after the installer upgrade test" gone "$c"
+    fi
+
     check "$name: --no-desktop install" run_installer "$c" --no-desktop
     check "$name: --no-desktop service active" in_c "$c" systemctl is-active --quiet reeframe.service
     check "$name: --no-desktop has no desktop app and shows the LAN address" backend_only_ok "$c" --no-desktop
@@ -352,6 +432,23 @@ for pair in u:rfr-e2e/ubuntu2404 d:rfr-e2e/debian12; do
     check "$name: --docker --no-desktop video" in_c "$c" bash /root/check_video.sh "$user" "$password"
     check "$name: --docker --no-desktop purge" run_installer "$c" --purge
     check "$name: --docker --no-desktop nothing left" gone "$c"
+
+    # Upgrade from the previous installer release, which pulls its own image.
+    if [[ -n $prev_installer ]]; then
+      prev_image=$(pin DOCKER_IMAGE "$prev_installer")
+      prev_image=${prev_image/\$BACKEND_VERSION/$(pin BACKEND_VERSION "$prev_installer")}
+      check "$name: --docker install with the Reeframe $prev_version installer" run_previous_installer "$c" --docker
+      check "$name: Reeframe $prev_version runs $prev_image" container_image_is "$c" "$prev_image"
+      check "$name: Reeframe $prev_version --docker video" in_c "$c" bash /root/check_video.sh "$user" "$password"
+      before=$(env_hash "$c")
+      check "$name: --docker upgrade Reeframe $prev_version to $(pin REEFRAME_VERSION)" run_installer "$c" --docker
+      check "$name: --docker upgrade runs $docker_image" container_image_is "$c" "$docker_image"
+      check "$name: --docker upgrade kept the secrets" test "$before" = "$(env_hash "$c")"
+      check "$name: --docker upgrade, admin logs in" admin_login "$c"
+      check "$name: --docker upgrade, video" in_c "$c" bash /root/check_video.sh "$user" "$password"
+      check "$name: --docker purge after the installer upgrade test" run_installer "$c" --purge
+      check "$name: --docker nothing left after the installer upgrade test" gone "$c"
+    fi
   fi
 done
 
