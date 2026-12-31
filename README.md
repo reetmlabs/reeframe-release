@@ -92,6 +92,10 @@ installed as a package next to it, unless you pass `--no-desktop`.
 release without an image, `DOCKER_PUBLISHED=0` at the top of `install.sh`
 makes `--docker` stop right away and point to the package install.
 
+The container keeps its log with Docker's `local` log driver, capped at 5
+files of 10 MB (`--log-driver local --log-opt max-size=10m --log-opt
+max-file=5`). A re-run replaces a container created without that limit.
+
 Plain output is also used when stdout is not a terminal, when `TERM=dumb`,
 or when `NO_COLOR` is set.
 

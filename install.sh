@@ -30,6 +30,15 @@ FRONTEND_REPO="reetmlabs/reeframe-frontend"
 DOCKER_IMAGE="ghcr.io/reetmlabs/reeframe-backend:$BACKEND_VERSION"
 DOCKER_CONTAINER="reeframe"
 DOCKER_LABEL="io.reeframe.installer"
+# Cap the container log (Docker's local driver, at most 5 files of 10 MB), so
+# a noisy or debug run can't fill the disk. A re-run recreates a container
+# that lacks these options.
+DOCKER_LOG_DRIVER="local"
+DOCKER_LOG_MAX_SIZE="10m"
+DOCKER_LOG_MAX_FILE="5"
+DOCKER_LOG_OPTS=(--log-driver "$DOCKER_LOG_DRIVER"
+  --log-opt "max-size=$DOCKER_LOG_MAX_SIZE" --log-opt "max-file=$DOCKER_LOG_MAX_FILE")
+DOCKER_LOG_CONFIG="$DOCKER_LOG_DRIVER max-size=$DOCKER_LOG_MAX_SIZE max-file=$DOCKER_LOG_MAX_FILE"
 DOCKER_DOCS="https://docs.docker.com/engine/install/"
 # --docker needs the backend image for BACKEND_VERSION on GHCR. Set this to
 # 0 for a backend release without one: --docker then stops early and points
@@ -1236,7 +1245,7 @@ pull_image() {
 
 start_container() {
   docker_image
-  local image=$REPLY uid gid current running
+  local image=$REPLY uid gid current running logs
   if ! uid=$(as_root docker run --rm --entrypoint id "$image" -u) ||
     ! gid=$(as_root docker run --rm --entrypoint id "$image" -g); then
     STEP_ERROR="Could not read the service user from $image"
@@ -1251,19 +1260,20 @@ start_container() {
   if our_container; then
     current=$(as_root docker inspect -f '{{.Config.Image}}' "$DOCKER_CONTAINER")
     running=$(as_root docker inspect -f '{{.State.Running}}' "$DOCKER_CONTAINER")
-    if [[ $current == "$image" ]]; then
+    logs=$(as_root docker inspect -f '{{.HostConfig.LogConfig.Type}} max-size={{index .HostConfig.LogConfig.Config "max-size"}} max-file={{index .HostConfig.LogConfig.Config "max-file"}}' "$DOCKER_CONTAINER")
+    if [[ $current == "$image" && $logs == "$DOCKER_LOG_CONFIG" ]]; then
       echo "Container already uses $image (running=$running)"
       [[ $running == true ]] || as_root docker start "$DOCKER_CONTAINER"
       wait_for_backend "docker logs $DOCKER_CONTAINER" || return
       lan_warning
       return 0
     fi
-    echo "Replacing container ($current) with $image"
+    echo "Replacing container ($current, log: $logs) with $image (log: $DOCKER_LOG_CONFIG)"
     as_root docker rm -f "$DOCKER_CONTAINER"
   fi
 
   if ! as_root docker run -d --name "$DOCKER_CONTAINER" --label "$DOCKER_LABEL=1" \
-    --restart unless-stopped --network host --env-file "$ENV_FILE" \
+    --restart unless-stopped --network host --env-file "$ENV_FILE" "${DOCKER_LOG_OPTS[@]}" \
     -v "$DATA_DIR:/var/lib/reeframe" "$image"; then
     STEP_ERROR="Could not start the backend container"
     return 1
