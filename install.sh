@@ -21,8 +21,8 @@ set -uo pipefail
 # Pinned versions
 # ---------------------------------------------------------------------------
 INSTALLER_VERSION="0.2.0"
-REEFRAME_VERSION="0.4.0"
-BACKEND_VERSION="0.4.1"
+REEFRAME_VERSION="0.4.1"
+BACKEND_VERSION="0.4.2"
 FRONTEND_VERSION="0.4.0"
 
 BACKEND_REPO="reetmlabs/reeframe-backend"
