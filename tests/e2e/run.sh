@@ -154,10 +154,12 @@ log_limit_ok() {
 }
 
 # Recreate the container as an installer from before the log options would:
-# the same installer with them taken out, which sees the mismatch and
-# replaces the container.
+# the same installer with the options taken out and an expected log config
+# no container has, so it replaces the container.
 recreate_without_log_limit() {
-  sed 's/ "\${DOCKER_LOG_OPTS\[@\]}"//' "$repo/install.sh" >"$logdir/install-nolog.sh" &&
+  sed -e 's/ "\${DOCKER_LOG_OPTS\[@\]}"//' -e 's/^DOCKER_LOG_CONFIG=.*/DOCKER_LOG_CONFIG=none/' \
+    "$repo/install.sh" >"$logdir/install-nolog.sh" &&
+    grep -qx 'DOCKER_LOG_CONFIG=none' "$logdir/install-nolog.sh" &&
     ! grep -q 'DOCKER_LOG_OPTS\[@\]' "$logdir/install-nolog.sh" &&
     docker cp "$logdir/install-nolog.sh" "$1:/home/tester/install-nolog.sh" &&
     installer=install-nolog.sh run_installer "$1" --docker &&
