@@ -5,8 +5,19 @@ Installer for Reeframe: the backend service and the desktop app.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
+curl -fsSL https://github.com/reetmlabs/reeframe-release/releases/latest/download/install.sh | bash
 ```
+
+That address always gives the installer of the latest release. Each release
+pins its backend and app versions, so to install a given release, use its
+own installer, for example 0.4.2:
+
+```sh
+curl -fsSL https://github.com/reetmlabs/reeframe-release/releases/download/v0.4.2/install.sh | bash
+```
+
+The releases also list a `SHA256SUMS` for `install.sh`, to check a download
+before running it.
 
 Supported: Ubuntu 24.04 on x86_64, and Debian 12 on x86_64 with `--docker`.
 The installer uses the
@@ -85,7 +96,7 @@ Secrets, the database and recordings are kept. The log is
 To pass options through `curl | bash`, use `bash -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --no-desktop
+curl -fsSL https://github.com/reetmlabs/reeframe-release/releases/latest/download/install.sh | bash -s -- --no-desktop
 ```
 
 | Option | What it does |
