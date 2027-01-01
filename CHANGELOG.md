@@ -36,5 +36,4 @@ Backend 0.4.3 and desktop app 0.4.1.
 - After the machine gets a new address from DHCP, backend 0.4.3 keeps
   offering the old address to WebRTC clients until the service restarts, so
   the app falls back to RTSP. A fixed address or a DHCP reservation avoids
-  it. The fix is planned for the next backend release (reeframe-backend
-  #87).
+  it. The fix is planned for the next backend release.
