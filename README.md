@@ -27,8 +27,24 @@ It runs as a normal user and asks for sudo once (or runs directly as root). By d
 
 With `--no-desktop` it stops after step 3.
 
-The backend listens on all interfaces, port 8080 for the API and 8554 for
-RTSP, so other computers on your network can reach it.
+The backend listens on all interfaces, port 8080 for the API, 8554 for
+RTSP and UDP 8556 for WebRTC live video, so other computers on your network
+can reach it. The app plays live video over WebRTC and falls back to RTSP
+when WebRTC doesn't connect.
+
+The backend offers WebRTC clients the machine's primary LAN address (the
+`--docker` container uses the host network, so it is the host's). To offer
+other addresses, such as a VPN address next to the LAN one, set
+`VMS_WEBRTC__ANNOUNCE_IP` in `/etc/reeframe/env` to a comma separated list,
+for example `VMS_WEBRTC__ANNOUNCE_IP=192.168.1.5,100.64.0.7`, then run
+`sudo systemctl restart reeframe`. With `--docker` the container reads the
+file only when it is created: run `sudo docker rm -f reeframe` and the
+installer with `--docker` again, which keeps the secrets and the data.
+
+Known issue in backend 0.4.3: after the machine gets a new address from
+DHCP, the backend keeps offering the old one until it restarts, so WebRTC
+doesn't connect and the app falls back to RTSP. A fixed address or a DHCP
+reservation avoids it.
 
 The backend serves HTTPS on port 8080 itself. Unless you configure a
 certificate, it creates a self-signed one on its first start. At the end the
@@ -88,7 +104,7 @@ package: on Debian 12 the installer refuses the package install and points to
 `--docker`, which runs the Ubuntu 24.04 based image. The desktop app is still
 installed as a package next to it, unless you pass `--no-desktop`.
 
-`--docker` runs `ghcr.io/reetmlabs/reeframe-backend:0.4.2`. For a backend
+`--docker` runs `ghcr.io/reetmlabs/reeframe-backend:0.4.3`. For a backend
 release without an image, `DOCKER_PUBLISHED=0` at the top of `install.sh`
 makes `--docker` stop right away and point to the package install.
 
