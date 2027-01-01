@@ -178,3 +178,13 @@ python3 tests/e2e/rtsp_test_server.py
 To see it in the desktop app, add a camera with that URL and open live view.
 The end-to-end check also installs `gstreamer1.0-libav`, `gstreamer1.0-tools`
 and `jq` to decode the restream and read the API.
+
+## Releasing
+
+1. Set `REEFRAME_VERSION`, `BACKEND_VERSION` and `FRONTEND_VERSION` in
+   `install.sh` to published releases (the installer checks the packages
+   against their `SHA256SUMS`) and add the notes to `CHANGELOG.md`.
+2. Run `tests/e2e/run.sh --docker-image <pinned image>` and merge.
+3. Tag the merge commit `v<REEFRAME_VERSION>` and push the tag. The Release
+   workflow checks the tag and the pinned releases, then publishes a GitHub
+   release with `install.sh` and the changelog section.

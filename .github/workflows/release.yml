@@ -1,0 +1,49 @@
+name: Release
+
+# Pushing a tag vX.Y.Z publishes the installer release: it checks that the
+# tag matches REEFRAME_VERSION and that the pinned packages and image are
+# published, then creates the GitHub release with install.sh and the
+# changelog section of that version.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches REEFRAME_VERSION
+        run: |
+          pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" install.sh; }
+          test "$GITHUB_REF_NAME" = "v$(pin REEFRAME_VERSION)"
+
+      - name: Pinned packages and image are published
+        run: |
+          pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" install.sh; }
+          backend=$(pin BACKEND_VERSION)
+          frontend=$(pin FRONTEND_VERSION)
+          get() { curl -fsSL "https://github.com/reetmlabs/$1/releases/download/v$2/SHA256SUMS"; }
+          get reeframe-backend "$backend" | grep -q " reeframe-backend_${backend}_ubuntu24.04_amd64.deb$"
+          get reeframe-frontend "$frontend" | grep -q " reeframe-frontend_${frontend}_amd64.deb$"
+          if [ "$(pin DOCKER_PUBLISHED)" = 1 ]; then
+            docker manifest inspect "ghcr.io/reetmlabs/reeframe-backend:$backend" >/dev/null
+          fi
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## / { exit }
+            on { print }' CHANGELOG.md >notes.md
+          test -s notes.md
+          sha256sum install.sh >SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" install.sh SHA256SUMS \
+            --title "Reeframe $version" --notes-file notes.md --verify-tag
