@@ -2,7 +2,11 @@
 #
 # Reeframe installer: backend service and desktop app.
 #
-#   curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
+#   curl -fsSL https://github.com/reetmlabs/reeframe-release/releases/latest/download/install.sh | bash
+#
+# That is the installer of the latest release. A given release's installer,
+# which installs the versions pinned below, is at
+# https://github.com/reetmlabs/reeframe-release/releases/download/vX.Y.Z/install.sh
 #
 # Installs the Reeframe backend (a .deb running as reeframe.service, or a
 # Docker container with --docker) and the desktop app (a .deb), all prebuilt
@@ -30,6 +34,8 @@ FRONTEND_REPO="reetmlabs/reeframe-frontend"
 DOCKER_IMAGE="ghcr.io/reetmlabs/reeframe-backend:$BACKEND_VERSION"
 DOCKER_CONTAINER="reeframe"
 DOCKER_LABEL="io.reeframe.installer"
+RELEASE_URL="https://github.com/reetmlabs/reeframe-release/releases"
+INSTALL_URL="$RELEASE_URL/latest/download/install.sh"
 # Cap the container log (Docker's local driver, at most 5 files of 10 MB), so
 # a noisy or debug run can't fill the disk. A re-run recreates a container
 # that lacks these options.
@@ -1839,7 +1845,7 @@ debian12_gate() {
   else
     ui_note "On Debian 12, run the backend in Docker instead: install.sh --docker (once its Docker image is published)."
   fi
-  ui_note "curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --docker"
+  ui_note "curl -fsSL $INSTALL_URL | bash -s -- --docker"
   ui_note "Ubuntu 24.04 runs the package directly."
   exit 2
 }
@@ -1852,9 +1858,13 @@ usage() {
 Reeframe installer $INSTALLER_VERSION (Reeframe $REEFRAME_VERSION)
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
+  curl -fsSL $INSTALL_URL | bash
   curl -fsSL .../install.sh | bash -s -- [options]
   bash install.sh [options]
+
+This is the installer of Reeframe $REEFRAME_VERSION. The address above always
+gives the latest release; to install this one again later, use
+$RELEASE_URL/download/v$REEFRAME_VERSION/install.sh
 
 Installs or upgrades the backend (reeframe.service) and the desktop app.
 Supported: Ubuntu 24.04 on x86_64, and Debian 12 on x86_64 with --docker

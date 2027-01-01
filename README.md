@@ -5,8 +5,19 @@ Installer for Reeframe: the backend service and the desktop app.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash
+curl -fsSL https://github.com/reetmlabs/reeframe-release/releases/latest/download/install.sh | bash
 ```
+
+That address always gives the installer of the latest release. Each release
+pins its backend and app versions, so to install a given release, use its
+own installer, for example 0.4.2:
+
+```sh
+curl -fsSL https://github.com/reetmlabs/reeframe-release/releases/download/v0.4.2/install.sh | bash
+```
+
+The releases also list a `SHA256SUMS` for `install.sh`, to check a download
+before running it.
 
 Supported: Ubuntu 24.04 on x86_64, and Debian 12 on x86_64 with `--docker`.
 The installer uses the
@@ -85,12 +96,12 @@ Secrets, the database and recordings are kept. The log is
 To pass options through `curl | bash`, use `bash -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reetmlabs/reeframe-release/main/install.sh | bash -s -- --no-desktop
+curl -fsSL https://github.com/reetmlabs/reeframe-release/releases/latest/download/install.sh | bash -s -- --no-desktop
 ```
 
 | Option | What it does |
 | --- | --- |
-| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. Not available until the backend image is published; see below. |
+| `--docker` | Run the backend in Docker (`ghcr.io/reetmlabs/reeframe-backend`, host network, data in `/var/lib/reeframe`). Docker must be installed already. |
 | `--no-desktop` | Install only the backend (package or `--docker`), without the desktop app and its defaults file. Use this on a server and connect from the Reeframe app on another PC by adding the site `https://<this machine's LAN address>:8080`; the summary prints that address. |
 | `--uninstall` | Remove whatever is installed: the backend (package or container) and the desktop app. Data and secrets stay. |
 | `--purge` | Also delete `/var/lib/reeframe` and `/etc/reeframe`, after you type `delete` |
